@@ -7,6 +7,8 @@
 #include <print>
 #include <string>
 
+#include <google/protobuf/descriptor.h>
+
 #include "fixture.h"
 
 namespace asrv1 = ai::pipestream::asr::v1;
@@ -172,6 +174,30 @@ void verify_task_and_task_raw() {
   expect_invalid(options, "TranscribeOptions.task_raw", "unknown task_raw");
 }
 
+void verify_keep_media_option() {
+  const auto* field = asrv1::TranscribeOptions::descriptor()->FindFieldByNumber(21);
+  require(field != nullptr && field->name() == "keep_media",
+          "TranscribeOptions.keep_media sits at tag 21");
+
+  asrv1::TranscribeOptions unset;
+  unset.set_model("tiny.en");
+  require(!unset.has_keep_media() && !unset.keep_media(), "keep_media defaults unset");
+  expect_ok(unset, "unset keep_media accepted");
+
+  for (const bool flag : {true, false}) {
+    asrv1::TranscribeOptions options;
+    options.set_model("tiny.en");
+    options.set_keep_media(flag);
+    std::string bytes;
+    require(options.SerializeToString(&bytes), "TranscribeOptions serializes");
+    asrv1::TranscribeOptions decoded;
+    require(decoded.ParseFromString(bytes), "TranscribeOptions parses");
+    require(decoded.has_keep_media() && decoded.keep_media() == flag,
+            "keep_media presence and value round-trip over protobuf");
+    expect_ok(decoded, flag ? "keep_media=true accepted" : "keep_media=false accepted");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -182,6 +208,7 @@ int main() {
     verify_inline_options_unimplemented();
     verify_model_type_resolution();
     verify_task_and_task_raw();
+    verify_keep_media_option();
   } catch (const std::exception& ex) {
     std::println(stderr, "FAIL: {}", ex.what());
     return 1;
