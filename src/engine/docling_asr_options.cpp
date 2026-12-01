@@ -11,7 +11,7 @@ namespace {
 
 bool has_unsupported_inline(const asrv1::TranscribeOptions& options) {
   return options.has_transformers() || options.has_mlx_whisper() ||
-         options.has_native_whisper();
+         options.has_native_whisper() || options.has_mlx_audio();
 }
 
 std::optional<asrv1::Task> parse_task_raw(std::string_view raw) {
@@ -80,7 +80,8 @@ grpc::Status validate_docling_asr_options(const asrv1::TranscribeOptions& option
     return {grpc::StatusCode::INVALID_ARGUMENT, "TranscribeOptions.engine has an unknown value"};
   }
   const int arms = options.has_remote() + options.has_transformers() +
-                   options.has_mlx_whisper() + options.has_native_whisper();
+                   options.has_mlx_whisper() + options.has_native_whisper() +
+                   options.has_mlx_audio();
   if (arms > 1) {
     return {grpc::StatusCode::INVALID_ARGUMENT, "TranscribeOptions engine options are mutually exclusive"};
   }
@@ -88,6 +89,7 @@ grpc::Status validate_docling_asr_options(const asrv1::TranscribeOptions& option
     const auto selected = options.has_remote() ? asrv1::ASR_ENGINE_KIND_REMOTE :
         options.has_transformers() ? asrv1::ASR_ENGINE_KIND_TRANSFORMERS :
         options.has_mlx_whisper() ? asrv1::ASR_ENGINE_KIND_MLX_WHISPER :
+        options.has_mlx_audio() ? asrv1::ASR_ENGINE_KIND_MLX_AUDIO :
                                   asrv1::ASR_ENGINE_KIND_NATIVE_WHISPER;
     if (options.engine() != selected) {
       return {grpc::StatusCode::INVALID_ARGUMENT, "TranscribeOptions.engine conflicts with its options"};
@@ -116,6 +118,10 @@ grpc::Status validate_docling_asr_options(const asrv1::TranscribeOptions& option
         return {grpc::StatusCode::UNIMPLEMENTED,
                 "TranscribeOptions.engine=NATIVE_WHISPER is not served by this build "
                 "(whisper.cpp only); omit engine or set WHISPER_CPP"};
+      case asrv1::ASR_ENGINE_KIND_MLX_AUDIO:
+        return {grpc::StatusCode::UNIMPLEMENTED,
+                "TranscribeOptions.engine=MLX_AUDIO is not served by this build "
+                "(whisper.cpp only); omit engine or set WHISPER_CPP"};
       default:
         return {grpc::StatusCode::INVALID_ARGUMENT,
                 "TranscribeOptions.engine has an unknown value"};
@@ -130,6 +136,10 @@ grpc::Status validate_docling_asr_options(const asrv1::TranscribeOptions& option
     if (options.has_mlx_whisper()) {
       return {grpc::StatusCode::UNIMPLEMENTED,
               "TranscribeOptions.mlx_whisper is not served by this build"};
+    }
+    if (options.has_mlx_audio()) {
+      return {grpc::StatusCode::UNIMPLEMENTED,
+              "TranscribeOptions.mlx_audio is not served by this build"};
     }
     return {grpc::StatusCode::UNIMPLEMENTED,
             "TranscribeOptions.native_whisper is not served by this build"};
