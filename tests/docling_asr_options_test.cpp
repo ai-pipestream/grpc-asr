@@ -3,7 +3,7 @@
 // name; whisper.cpp-servable presets resolve to a model id.
 
 #include "engine/docling_asr_options.h"
-#include "service/asr_service.h"
+#include "service/service_info_backend.h"
 
 #include <print>
 #include <string>

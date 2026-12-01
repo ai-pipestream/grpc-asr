@@ -381,14 +381,28 @@ message InlineAsrNativeWhisperOptions {
 
 // Options for the mlx-audio ASR backend; unavailable in this collector.
 message InlineAsrMlxAudioOptions {
+  // Source language of the audio as an ISO 639-1 code; unset lets the
+  // model detect the language or use its default.
   optional string language = 1;
-  optional int32 max_new_tokens = 2;  // default 1024
+  // Token limit for each window, used only by the Transformers fallback;
+  // docling's default is 1024.
+  optional int32 max_new_tokens = 2;
+  // Text that guides the model: the initial prompt for whisper and the
+  // instruction for granite.
   optional string prompt = 3;
-  optional string revision = 4;       // default "main"
-  repeated string supported_devices = 5;  // device names, open
+  // Hugging Face revision of the checkpoint; docling's default is "main".
+  optional string revision = 4;
+  // Accelerator device names the backend supports, as docling names them.
+  repeated string supported_devices = 5;
+  // Requested transcription or translation task.
   optional Task task = 6;
+  // Original task name when the enum has no matching value.
   optional string task_raw = 7;
+  // Whether a Transformers fallback is configured for when mlx-audio
+  // cannot run.
   optional bool transformers_fallback = 8;
+  // Allow an unpinned Granite checkpoint, whose tokenizer mlx-audio loads
+  // with remote code enabled.
   optional bool trust_remote_code = 9;
 }
 

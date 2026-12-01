@@ -209,6 +209,7 @@ add_library(asr_core STATIC
   src/engine/remote_engine.cpp
   src/engine/docling_asr_options.cpp
   src/document/document_fold.cpp
+  src/service/service_info_backend.cpp
   src/service/asr_service.cpp)
 target_include_directories(asr_core PUBLIC src)
 target_include_directories(asr_core SYSTEM PRIVATE third_party/miniaudio)
