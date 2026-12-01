@@ -107,6 +107,24 @@ struct OpenvinoGgmlDevice {
 // backend, or when the backend came up on a different device.
 OpenvinoGgmlDevice find_openvino_ggml_device(const std::string& requested);
 
+// The ggml device whisper.cpp runs on under GRPC_ASR_BACKEND=cuda.
+struct CudaGgmlDevice {
+    ggml_backend_dev_t device = nullptr;
+    // Index among the GPU-type ggml devices of every backend, which is how
+    // whisper_context_params.gpu_device counts.
+    int gpu_index = -1;
+    // ggml's own names for it: "CUDA0" and the card's name.
+    std::string name;
+    std::string description;
+};
+
+// Finds device `cuda_device` (GRPC_ASR_CUDA_DEVICE, counted from 0) of ggml's
+// CUDA backend. Throws std::invalid_argument when this build has no CUDA
+// backend, or when CUDA has no such device: a container without --gpus all,
+// a driver that did not start, or an index past the last card. whisper.cpp
+// would run on the CPU in each of those cases.
+CudaGgmlDevice find_cuda_ggml_device(int cuda_device);
+
 // True when ggml's OpenVINO backend can run whisper weights of this
 // whisper_model_ftype value. Q5_0, the usual whisper.cpp quantization, is
 // among them; Q2_K and Q3_K are not.

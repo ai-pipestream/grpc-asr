@@ -98,14 +98,15 @@ class ModelPool {
     // The verified backend name: "cuda", "openvino", or "cpu".
     const std::string& backend() const { return backend_; }
 
-    // Where Whisper runs, for logs: "full graph on OpenVINO GPU (<device
-    // name>)", "encoder on OpenVINO GPU (<device name>), decoder on CPU",
-    // "full graph on CPU". Empty for cuda, which reports through whisper.cpp.
+    // Where Whisper runs, for logs, as read back from ggml: "full graph on
+    // CUDA0 (<card name>)", "full graph on OpenVINO GPU (<device name>)",
+    // "encoder on OpenVINO GPU (<device name>), decoder on CPU", "full graph
+    // on CPU".
     const std::string& placement() const { return placement_; }
 
-    // Whisper compute nodes that ran outside the selected OpenVINO device
-    // since startup finished (full mode; startup itself fails on any). 0 is
-    // the only healthy value. Also exported as
+    // Whisper compute nodes that ran outside the selected device since
+    // startup finished (cuda and OpenVINO full mode; startup itself fails on
+    // any). 0 is the only healthy value. Also exported as
     // grpc_asr_whisper_off_device_nodes_total.
     uint64_t off_device_nodes() const;
 

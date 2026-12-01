@@ -143,14 +143,31 @@ ModelPool::ModelPool(const Config& config) : backend_(config.backend), warmed_up
     const bool openvino_full = backend_ == "openvino" && config.openvino_mode == "full";
     OpenvinoDevice openvino_device;
     OpenvinoGgmlDevice openvino_ggml;
+    // The ggml device every Whisper graph must run on (cuda, OpenVINO full
+    // mode), the setting that names it, and the device's name for messages.
+    // whisper.cpp runs on the CPU, without a word, when that device does not
+    // open, and ggml's scheduler gives the CPU any op the device cannot run;
+    // both are startup failures here.
+    ggml_backend_dev_t required_device = nullptr;
+    std::string requirement;
+    std::string device_label;
     if (backend_ == "cuda") {
-        if (ggml_backend_reg_by_name("CUDA") == nullptr) {
+        if (!config.warmup) {
             throw std::invalid_argument(
-                "GRPC_ASR_BACKEND=cuda: this build has no CUDA backend (available: " +
-                available_backends() + "); build with -DGRPC_ASR_CUDA=ON on a CUDA host");
+                "GRPC_ASR_WARMUP=0 cannot be combined with GRPC_ASR_BACKEND=cuda: the warmup "
+                "pass is where every Whisper graph is checked to run on the CUDA device");
         }
+        const CudaGgmlDevice cuda = find_cuda_ggml_device(config.cuda_device);
+        required_device = cuda.device;
+        requirement = "GRPC_ASR_BACKEND=cuda";
+        device_label = "CUDA device " + std::to_string(config.cuda_device) + " (" + cuda.name +
+                       ", " + cuda.description + ")";
+        recorder_ = std::make_unique<PlacementRecorder>(cuda.device);
         cparams.use_gpu = true;
-        cparams.gpu_device = config.cuda_device;
+        cparams.gpu_device = cuda.gpu_index;
+        placement_ = "full graph on " + cuda.name + " (" + cuda.description + ")";
+        std::println("grpc-asr cuda: GRPC_ASR_CUDA_DEVICE={} is ggml device {} ({})",
+                     config.cuda_device, cuda.name, cuda.description);
     } else if (backend_ == "openvino") {
         if (!openvino_built()) {
             throw std::invalid_argument(
@@ -170,6 +187,9 @@ ModelPool::ModelPool(const Config& config) : backend_(config.backend), warmed_up
         openvino_device = require_openvino_device(config);
         if (openvino_full) {
             openvino_ggml = start_openvino_ggml(config);
+            required_device = openvino_ggml.device;
+            requirement = "GRPC_ASR_OPENVINO_MODE=full";
+            device_label = "OpenVINO " + config.openvino_device;
             recorder_ = std::make_unique<PlacementRecorder>(openvino_ggml.device);
             cparams.use_gpu = true;
             cparams.gpu_device = openvino_ggml.gpu_index;
@@ -252,12 +272,13 @@ ModelPool::ModelPool(const Config& config) : backend_(config.backend), warmed_up
             }
             // Push before OpenVINO/warmup so ~Entry frees the state on throw.
             entry->all_states.push_back(state);
-            if (openvino_full && !asr_whisper_state_has_device(state, openvino_ggml.device)) {
+            if (required_device != nullptr &&
+                !asr_whisper_state_has_device(state, required_device)) {
                 // whisper.cpp carries on with CPU alone when the selected
                 // device fails to initialize.
                 throw std::runtime_error(
-                    "GRPC_ASR_BACKEND=openvino: state " + std::to_string(i) + " of model '" +
-                    name + "' did not open OpenVINO device " + config.openvino_device +
+                    "GRPC_ASR_BACKEND=" + backend_ + ": state " + std::to_string(i) +
+                    " of model '" + name + "' did not open " + device_label +
                     "; whisper.cpp fell back to CPU");
             }
             if (backend_ == "openvino" && !openvino_full) {
@@ -310,17 +331,16 @@ ModelPool::ModelPool(const Config& config) : backend_(config.backend), warmed_up
             }
             entry->free_states.push_back(state);
         }
-        if (openvino_full) {
+        if (recorder_) {
             // Every state of this model ran its warmup under the recorder.
             // ggml's scheduler moves an op the device cannot run to the CPU
-            // backend on its own; that is a startup failure here (#30).
+            // backend on its own; that is a startup failure here (#30, #34).
             const std::vector<std::string> strays = recorder_->violations();
             if (!strays.empty()) {
                 throw std::runtime_error(
-                    "GRPC_ASR_OPENVINO_MODE=full: model '" + name +
-                    "' does not run completely on OpenVINO " + config.openvino_device + ": " +
-                    joined(strays) + " (compute nodes on the device: " + recorder_->summary() +
-                    ")");
+                    requirement + ": model '" + name + "' does not run completely on " +
+                    device_label + ": " + joined(strays) +
+                    " (compute nodes on the device: " + recorder_->summary() + ")");
             }
             std::println("grpc-asr placement: {} {}; compute nodes on the device: {}", name,
                          placement_, recorder_->summary());

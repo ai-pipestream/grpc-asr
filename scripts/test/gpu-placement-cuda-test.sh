@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# GPU placement receipt for the CUDA image (#34): proves Whisper runs whole on
+# the NVIDIA GPU (conv, encoder, cross-attention and decoder), that the
+# server process holds GPU memory, and that a missing GPU, a device index
+# CUDA does not have, or warmup off stops startup instead of running on CPU.
+#
+#   scripts/test/gpu-placement-cuda-test.sh <cuda-image> <models-dir>
+#
+# <models-dir> holds the ggml-<name>.bin weights to serve. Set
+# GRPC_ASR_MODELS (e.g. "tiny.en,base") when the directory also holds files
+# that are not Whisper weights, such as a VAD or Parakeet model. Needs a host
+# with an NVIDIA GPU and the container toolkit (`docker run --gpus all`);
+# krick's RTX 4080 is the fleet's. Without one the test FAILS; it never
+# skips, so a host that lost its GPU cannot pass.
+#
+# Checks, in order:
+#   1. no GPU in the container: startup must fail (the image's CUDA build
+#      cannot load without the driver, or CUDA sees no device);
+#   2. GRPC_ASR_CUDA_DEVICE one past the last card: startup must fail with
+#      the server's own "names no CUDA device" (whisper.cpp would have run
+#      on the CPU and the server would have reported "cuda");
+#   3. GRPC_ASR_WARMUP=0: startup must fail (the warmup pass carries the
+#      placement check);
+#   4. with the GPU: every loaded model must log "full graph on CUDA<n>
+#      (<card name>)" with all compute nodes of all four Whisper graphs on
+#      the device, the off-device counter must read 0, and nvidia-smi must
+#      list the server process with GPU memory.
+set -euo pipefail
+image=${1:?cuda image}
+models=${2:?models dir}
+models=$(cd "$models" && pwd)
+work=$(mktemp -d)
+server=grpc-asr-gpu-placement-cuda-$$
+cleanup() {
+  if docker inspect "$server" >/dev/null 2>&1; then
+    echo "== server log (tail)"
+    docker logs "$server" 2>&1 | tail -40 || true
+    docker rm -f "$server" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+fail() { echo "gpu-placement-cuda: FAIL: $*" >&2; exit 1; }
+
+command -v nvidia-smi >/dev/null 2>&1 || fail "no nvidia-smi on this host; this test needs the NVIDIA GPU"
+cards=$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l)
+[ "$cards" -gt 0 ] || fail "nvidia-smi lists no GPU"
+ls "$models"/ggml-*.bin >/dev/null 2>&1 || fail "no ggml-*.bin weights in $models"
+base_env=(-e GRPC_ASR_BACKEND=cuda -e GRPC_ASR_METRICS_ADDRESS=0.0.0.0:9464)
+[ -z "${GRPC_ASR_MODELS:-}" ] || base_env+=(-e "GRPC_ASR_MODELS=$GRPC_ASR_MODELS")
+run_args=(--read-only --tmpfs /tmp -v "$models:/models:ro")
+
+# A startup that must fail: exits non-zero within the timeout, never comes up
+# listening, and its log carries the expected text. Later -e arguments
+# override base_env.
+expect_startup_failure() {
+  local label=$1 text=$2; shift 2
+  echo "== $label: startup must fail"
+  set +e
+  timeout 300 docker run --rm "${run_args[@]}" "${base_env[@]}" "$@" "$image" > "$work/fail.log" 2>&1
+  local code=$?
+  set -e
+  grep -E "Startup failed|libcuda|CUDA|GRPC_ASR_" "$work/fail.log" | head -3 || true
+  [ "$code" != 0 ] && [ "$code" != 124 ] || fail "$label: startup exit $code, wanted a failure"
+  grep -qF "$text" "$work/fail.log" || fail "$label: log lacks '$text'"
+  ! grep -q "grpc-asr listening on" "$work/fail.log" || fail "$label: the server came up"
+  echo "failed as required (exit $code)"
+}
+
+# Without --gpus the CUDA build cannot even load (the driver library is
+# missing); either that or the server's own refusal is a failure, never a
+# CPU run.
+echo "== no GPU in the container: startup must fail"
+set +e
+timeout 300 docker run --rm "${run_args[@]}" "${base_env[@]}" "$image" > "$work/nogpu.log" 2>&1
+code=$?
+set -e
+head -3 "$work/nogpu.log"
+[ "$code" != 0 ] && [ "$code" != 124 ] || fail "no GPU: startup exit $code, wanted a failure"
+! grep -q "grpc-asr listening on" "$work/nogpu.log" || fail "no GPU: the server came up"
+echo "failed as required (exit $code)"
+
+expect_startup_failure "device past the last card" "names no CUDA device" \
+  --gpus all -e "GRPC_ASR_CUDA_DEVICE=$cards"
+expect_startup_failure "no warmup" "GRPC_ASR_WARMUP=0 cannot be combined with GRPC_ASR_BACKEND=cuda" \
+  --gpus all -e GRPC_ASR_WARMUP=0
+
+echo "== boot with the GPU"
+docker run -d --name "$server" -p 127.0.0.1::9464 "${run_args[@]}" "${base_env[@]}" \
+  --gpus all "$image" >/dev/null
+listening=false
+for _ in $(seq 1 600); do
+  if docker logs "$server" 2>&1 | grep -q "grpc-asr listening on"; then listening=true; break; fi
+  [ "$(docker inspect -f '{{.State.Running}}' "$server")" = true ] || break
+  sleep 1
+done
+[ "$listening" = true ] || fail "server did not come up"
+docker logs "$server" > "$work/boot.log" 2>&1
+grep -E "grpc-asr (cuda|placement):" "$work/boot.log" || true
+
+grep -q "^grpc-asr cuda: GRPC_ASR_CUDA_DEVICE=0 is ggml device CUDA0 (" "$work/boot.log" ||
+  fail "the log does not name CUDA device 0 with the card's name"
+grep "^grpc-asr placement: " "$work/boot.log" > "$work/placement.txt" || fail "no placement line"
+loaded=$(grep -c "^grpc-asr model loaded: " "$work/boot.log")
+[ "$(wc -l < "$work/placement.txt")" = "$loaded" ] ||
+  fail "$loaded model(s) loaded but not as many placement lines"
+# Every line: the full graph on CUDA, and for each of the four graphs
+# "<nodes on device>/<compute nodes>" equal and above zero.
+awk '
+  !/ full graph on CUDA[0-9]+ \(.+\); compute nodes on the device: / { print "not the full graph on CUDA: " $0; bad = 1; next }
+  {
+    counts = $0; sub(/.*compute nodes on the device: /, "", counts)
+    n = split(counts, stage, ", ")
+    if (n != 4) { print "expected four graphs: " $0; bad = 1; next }
+    split("conv encoder cross decoder", want, " ")
+    for (i = 1; i <= 4; i++) {
+      split(stage[i], part, " "); split(part[2], frac, "/")
+      if (part[1] != want[i] || frac[1] != frac[2] || frac[2] + 0 <= 0) {
+        print "graph " want[i] " is not fully on the device: " $0; bad = 1
+      }
+    }
+  }
+  END { exit bad }' "$work/placement.txt" || fail "placement is not complete"
+
+port=$(docker port "$server" 9464/tcp | head -1 | sed 's/.*://')
+curl -sf "http://127.0.0.1:$port/metrics" > "$work/metrics.prom"
+grep -qx 'grpc_asr_whisper_off_device_nodes_total 0' "$work/metrics.prom" ||
+  fail "grpc_asr_whisper_off_device_nodes_total is not 0"
+
+pid=$(docker inspect -f '{{.State.Pid}}' "$server")
+held=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits |
+       awk -F', ' -v pid="$pid" '$1 == pid { print $2 }')
+[ -n "$held" ] && [ "$held" -gt 0 ] || fail "nvidia-smi lists no GPU memory for the server process"
+echo "GPU memory held by the server after warmup: $held MiB"
+docker rm -f "$server" >/dev/null
+echo "gpu-placement-cuda: ok"
