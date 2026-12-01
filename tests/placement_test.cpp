@@ -2,7 +2,10 @@
 // off the required device is named, and that the recorder really sees all
 // four Whisper graphs through the patched whisper.cpp. Runs on the CPU
 // backend, so it holds in every build; the OpenVINO device itself is
-// openvino-full-test's job.
+// openvino-full-test's job. The CUDA cases (#34) run in a CUDA build on a
+// host with the driver, where the CUDA-linked tests are enabled: the device
+// lookup, a device past the last card failing startup, and a pool whose
+// Whisper nodes all ran on CUDA device 0.
 //
 // The graph cases need no model. The Whisper case needs GRPC_ASR_TEST_MODEL
 // and skips with 77 when it is absent.
@@ -25,6 +28,45 @@ using asr::engine::PlacementRecorder;
 using asr::engine::StagePlacement;
 
 namespace {
+
+// The message `run` throws, or empty when it returns.
+template <typename Run>
+std::string thrown_by(Run&& run) {
+    try {
+        run();
+    } catch (const std::exception& error) {
+        return error.what();
+    }
+    return {};
+}
+
+// GRPC_ASR_BACKEND=cuda names a ggml device or does not start (#34). In a
+// build without the CUDA backend the lookup says so; in a CUDA build an
+// index past the last card is refused, which is the case whisper.cpp would
+// have run on the CPU.
+void verify_cuda_device_lookup() {
+    ggml_backend_reg_t cuda = ggml_backend_reg_by_name("CUDA");
+    if (cuda == nullptr) {
+        const std::string message = thrown_by([] { asr::engine::find_cuda_ggml_device(0); });
+        require(message.contains("this build has no CUDA backend"),
+                "a build without CUDA says so: " + message);
+        return;
+    }
+    const int present = static_cast<int>(ggml_backend_reg_dev_count(cuda));
+    for (const int missing : {present, present + 3, -1}) {
+        const std::string message =
+            thrown_by([missing] { asr::engine::find_cuda_ggml_device(missing); });
+        require(message.contains("names no CUDA device"),
+                "GRPC_ASR_CUDA_DEVICE=" + std::to_string(missing) + " is refused: " + message);
+    }
+    for (int index = 0; index < present; index++) {
+        const asr::engine::CudaGgmlDevice found = asr::engine::find_cuda_ggml_device(index);
+        require(found.device != nullptr && found.name.starts_with("CUDA") &&
+                    !found.description.empty(),
+                "CUDA device " + std::to_string(index) + " is found with its ggml names");
+    }
+    std::println("cuda devices: {}", present);
+}
 
 // A graph with three compute nodes (MUL_MAT, ADD, GELU) and two layout-only
 // ones (RESHAPE, TRANSPOSE), scheduled on the CPU backend alone.
@@ -158,17 +200,56 @@ void verify_whisper_stages(const std::string& model) {
     }
 }
 
+// A pool asked for a CUDA device runs every Whisper node there or does not
+// start. Before #34 a device index past the last card loaded the model on
+// the CPU while the server reported "cuda".
+void verify_cuda_pool(const std::string& model) {
+    asr::Config config;
+    config.backend = "cuda";
+    config.concurrency = 1;
+    config.models_dir = std::filesystem::path(model).parent_path();
+    config.models = {"tiny.en"};
+    ggml_backend_reg_t cuda = ggml_backend_reg_by_name("CUDA");
+    if (cuda == nullptr) {
+        const std::string message = thrown_by([&] { asr::engine::ModelPool pool(config); });
+        require(message.contains("no CUDA backend"),
+                "a build without CUDA refuses GRPC_ASR_BACKEND=cuda: " + message);
+        return;
+    }
+    const int present = static_cast<int>(ggml_backend_reg_dev_count(cuda));
+    config.cuda_device = present;
+    const std::string past_last = thrown_by([&] { asr::engine::ModelPool pool(config); });
+    require(past_last.contains("names no CUDA device"),
+            "a CUDA device past the last card fails startup instead of running on the CPU (" +
+                (past_last.empty() ? std::string("the pool started") : past_last) + ")");
+    if (present == 0) {
+        return;
+    }
+    config.cuda_device = 0;
+    config.warmup = false;
+    require(thrown_by([&] { asr::engine::ModelPool pool(config); }).contains("GRPC_ASR_WARMUP=0"),
+            "the CUDA placement check needs the warmup pass");
+    config.warmup = true;
+    asr::engine::ModelPool pool(config);
+    require(pool.placement().starts_with("full graph on CUDA"),
+            "the placement names the device read back from ggml: " + pool.placement());
+    require(pool.off_device_nodes() == 0, "no Whisper node ran off the CUDA device");
+    std::println("cuda placement: {}", pool.placement());
+}
+
 }  // namespace
 
 int main() {
     try {
         verify_graph_accounting();
         verify_ftypes();
+        verify_cuda_device_lookup();
         const char* model = env_or_null("GRPC_ASR_TEST_MODEL");
         if (model == nullptr || slurp(model).empty()) {
             return missing_model_input("no model weights at $GRPC_ASR_TEST_MODEL");
         }
         verify_whisper_stages(model);
+        verify_cuda_pool(model);
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());
         return 1;

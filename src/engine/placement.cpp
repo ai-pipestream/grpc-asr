@@ -195,6 +195,46 @@ OpenvinoGgmlDevice find_openvino_ggml_device(const std::string& requested) {
     return found;
 }
 
+CudaGgmlDevice find_cuda_ggml_device(int cuda_device) {
+    ggml_backend_reg_t registry = ggml_backend_reg_by_name("CUDA");
+    if (registry == nullptr) {
+        throw std::invalid_argument(
+            "GRPC_ASR_BACKEND=cuda: this build has no CUDA backend (available: " +
+            backend_names() + "); build with -DGRPC_ASR_CUDA=ON on a CUDA host");
+    }
+    CudaGgmlDevice found;
+    int gpu_index = 0;
+    int cuda_index = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count() && cuda_device >= 0; i++) {
+        ggml_backend_dev_t device = ggml_backend_dev_get(i);
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(device);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        if (ggml_backend_dev_backend_reg(device) == registry) {
+            if (cuda_index == cuda_device) {
+                found.device = device;
+                found.gpu_index = gpu_index;
+                found.name = ggml_backend_dev_name(device);
+                found.description = ggml_backend_dev_description(device);
+                break;
+            }
+            cuda_index++;
+        }
+        gpu_index++;
+    }
+    if (found.device == nullptr) {
+        const size_t present = ggml_backend_reg_dev_count(registry);
+        throw std::invalid_argument(
+            "GRPC_ASR_BACKEND=cuda: GRPC_ASR_CUDA_DEVICE=" + std::to_string(cuda_device) +
+            " names no CUDA device; ggml's CUDA backend sees " + std::to_string(present) +
+            (present == 1 ? " device" : " devices") +
+            ". A container needs --gpus all (or a GPU reservation) and a working NVIDIA "
+            "driver; nothing runs on the CPU instead");
+    }
+    return found;
+}
+
 bool openvino_supports_ftype(int ftype) {
     // The weight types ggml's OpenVINO backend accepts
     // (ggml-openvino.cpp, supported_types), as whisper file types. Q5_0 is

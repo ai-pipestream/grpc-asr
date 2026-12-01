@@ -270,14 +270,14 @@ picks a subset, unset discovers all.
 |---|---|---|
 | `GRPC_ASR_LISTEN_ADDRESS` | `0.0.0.0:50055` | listen address |
 | `GRPC_ASR_BACKEND` | `cuda` | `cuda` \| `openvino` \| `cpu`; never silently substituted |
-| `GRPC_ASR_CUDA_DEVICE` | `0` | CUDA device index |
+| `GRPC_ASR_CUDA_DEVICE` | `0` | CUDA device index for the `cuda` backend; startup fails when CUDA has no such device (no `--gpus all`, a driver that did not start, an index past the last card), when a Whisper state does not open it, or when the warmup pass puts any Whisper compute node elsewhere |
 | `GRPC_ASR_OPENVINO_MODE` | `full` | how the `openvino` backend runs Whisper: `full` puts the whole graph (conv, encoder, cross-attention and decoder) on the device and fails startup unless a warmup pass shows every compute node there; `encoder` runs only the encoder on the device from a converted IR and decodes on CPU. Never switched for you; see [Whisper on an Intel GPU](#whisper-on-an-intel-gpu) |
 | `GRPC_ASR_OPENVINO_DEVICE` | `GPU` | OpenVINO device for the `openvino` backend, e.g. `GPU.1` on a multi-GPU host (OpenVINO names a lone GPU `GPU` and several `GPU.0`, `GPU.1`, ...); the OpenVINO image ships only the GPU plugin, a device OpenVINO cannot open stops the boot, and device lists (`AUTO:`, `HETERO:`, `MULTI:`, `BATCH:`) are refused because OpenVINO could move work to CPU through them |
 | `GRPC_ASR_OPENVINO_CACHE_DIR` | `/tmp/grpc-asr-openvino-cache` | OpenVINO compiled-kernel cache directory; mount a persistent volume here to skip first-boot shader compilation across container restarts. In `full` mode the cached graphs include their weights: size the volume at twice the model files |
 | `GRPC_ASR_MODELS_DIR` | `/models` | read-only weight mount |
 | `GRPC_ASR_MODELS` | discover | comma list of model names to load |
 | `GRPC_ASR_CONCURRENCY` | `2` | whisper states per model (concurrent transcriptions) |
-| `GRPC_ASR_WARMUP` | `1` | run a 1 s digital-silence inference pass on every pooled whisper state before listening (`0` disables); warmup failures exit non-zero at startup. `0` is refused with `GRPC_ASR_OPENVINO_MODE=full`, whose placement check runs on this pass |
+| `GRPC_ASR_WARMUP` | `1` | run a 1 s digital-silence inference pass on every pooled whisper state before listening (`0` disables); warmup failures exit non-zero at startup. `0` is refused with `GRPC_ASR_BACKEND=cuda` and with `GRPC_ASR_OPENVINO_MODE=full`, whose placement checks run on this pass |
 | `GRPC_ASR_QUEUE_TIMEOUT_SECONDS` | `1800` | how long a stream waits for a free whisper state before `RESOURCE_EXHAUSTED`; `0` waits as long as the client does |
 | `GRPC_ASR_MAX_MEDIA_BYTES` | `268435456` | upload cap, overrun is `RESOURCE_EXHAUSTED` |
 | `GRPC_ASR_MAX_DURATION_SECONDS` | `14400` | media duration cap, overrun is `RESOURCE_EXHAUSTED` |
@@ -303,9 +303,10 @@ HTTP/1.1 listener serving Prometheus text exposition at `GET /metrics`:
   `grpc_asr_queue_depth{model}`, `grpc_asr_queue_depth_max{model}`,
   `grpc_asr_queue_wait_seconds{model}` (histogram), `grpc_asr_warmup_seconds`.
 - **Placement:** `grpc_asr_whisper_off_device_nodes_total`, the Whisper
-  compute nodes that ran outside the selected OpenVINO device after startup
-  (`GRPC_ASR_OPENVINO_MODE=full`). Startup fails on any; this counts what a
-  later request shape might still move. Alert on anything above 0.
+  compute nodes that ran outside the selected device after startup
+  (`GRPC_ASR_BACKEND=cuda` and `GRPC_ASR_OPENVINO_MODE=full`). Startup fails
+  on any; this counts what a later request shape might still move. Alert on
+  anything above 0.
 - **Active streams & resident media bytes:** `grpc_asr_streams_active`,
   `grpc_asr_upload_bytes_resident`, `grpc_asr_memfd_bytes_resident`.
 - **Latency, throughput & windowing:** `grpc_asr_first_segment_seconds{model,path}`
@@ -453,6 +454,14 @@ file and for a `q5_0` quantization it writes, with two boots of a two-model
 pool in child processes and a decode that is made to fall back;
 `openvino-q5-0-test` compares `q5_0` weights read back from the device with
 ggml's CPU dequantizer.
+
+The CUDA image has the same receipt, `scripts/test/gpu-placement-cuda-test.sh
+<image> <models-dir>`, for a host with an NVIDIA GPU: it fails (never skips)
+without one, requires startup to fail with no GPU in the container, with
+`GRPC_ASR_CUDA_DEVICE` one past the last card and with warmup off, then
+requires the whole-graph placement line on `CUDA<n>` for every model, a zero
+off-device counter, and GPU memory held by the server process. On a CUDA
+host with the driver, `placement-test` covers the same cases in process.
 
 Published tags: the CPU image (`:latest-cpu` and versioned `-cpu` tags) is a
 multi-arch manifest list, linux/amd64 plus linux/arm64 (each leg builds and
