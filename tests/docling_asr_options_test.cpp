@@ -198,6 +198,72 @@ void verify_keep_media_option() {
   }
 }
 
+void verify_mlx_audio_options() {
+  const auto* mlx_audio_field = asrv1::TranscribeOptions::descriptor()->FindFieldByNumber(22);
+  require(mlx_audio_field != nullptr && mlx_audio_field->name() == "mlx_audio",
+          "TranscribeOptions.mlx_audio sits at tag 22");
+
+  asrv1::TranscribeOptions engine_only;
+  engine_only.set_engine(asrv1::ASR_ENGINE_KIND_MLX_AUDIO);
+  expect_unimplemented(engine_only, "MLX_AUDIO", "mlx_audio engine arm");
+
+  asrv1::TranscribeOptions inline_opts;
+  inline_opts.set_engine(asrv1::ASR_ENGINE_KIND_MLX_AUDIO);
+  auto* cfg = inline_opts.mutable_mlx_audio();
+  cfg->set_language("fr");
+  cfg->set_max_new_tokens(2048);
+  cfg->set_prompt("Initial prompt");
+  cfg->set_revision("abcdef123456");
+  cfg->add_supported_devices("mps");
+  cfg->add_supported_devices("cpu");
+  cfg->set_task(asrv1::TASK_TRANSLATE);
+  cfg->set_task_raw("translate");
+  cfg->set_transformers_fallback(false);
+  cfg->set_trust_remote_code(true);
+
+  std::string bytes;
+  require(inline_opts.SerializeToString(&bytes), "mlx_audio options serialize");
+  asrv1::TranscribeOptions decoded;
+  require(decoded.ParseFromString(bytes), "mlx_audio options parse");
+  require(decoded.has_mlx_audio() && decoded.mlx_audio().language() == "fr" &&
+              decoded.mlx_audio().max_new_tokens() == 2048 &&
+              decoded.mlx_audio().prompt() == "Initial prompt" &&
+              decoded.mlx_audio().revision() == "abcdef123456" &&
+              decoded.mlx_audio().supported_devices_size() == 2 &&
+              decoded.mlx_audio().supported_devices(0) == "mps" &&
+              decoded.mlx_audio().task() == asrv1::TASK_TRANSLATE &&
+              decoded.mlx_audio().task_raw() == "translate" &&
+              decoded.mlx_audio().has_transformers_fallback() &&
+              !decoded.mlx_audio().transformers_fallback() &&
+              decoded.mlx_audio().trust_remote_code(),
+          "all 9 InlineAsrMlxAudioOptions fields round-trip over protobuf");
+
+  decoded.clear_engine();
+  expect_unimplemented(decoded, "mlx_audio", "mlx_audio inline options alone");
+
+  decoded.set_engine(asrv1::ASR_ENGINE_KIND_WHISPER_CPP);
+  expect_invalid(decoded, "engine", "whisper_cpp engine conflicts with mlx_audio");
+
+  decoded.clear_engine();
+  decoded.mutable_transformers();
+  expect_invalid(decoded, "options", "mlx_audio conflicts with transformers");
+
+  for (const auto model : {asrv1::ASR_MODEL_TYPE_WHISPER_TINY_MLX_WHISPER,
+                           asrv1::ASR_MODEL_TYPE_WHISPER_TINY_MLX_AUDIO,
+                           asrv1::ASR_MODEL_TYPE_PARAKEET_CTC_1_1B_MLX_AUDIO,
+                           asrv1::ASR_MODEL_TYPE_PARAKEET_CTC_1_1B_TRANSFORMERS}) {
+    asrv1::TranscribeOptions preset_opt;
+    preset_opt.set_model_type(model);
+    require(preset_opt.model_type_raw().empty(), "enum value does not coerce into model_type_raw");
+    expect_unimplemented(preset_opt, "model_type", "new #5181 AsrModelType returns UNIMPLEMENTED");
+  }
+
+  asrv1::TranscribeOptions unknown_raw;
+  unknown_raw.set_model_type_raw("future_unlisted_asr_model");
+  require(!unknown_raw.has_model_type(), "unknown preset keeps model_type unset");
+  expect_unimplemented(unknown_raw, "model_type_raw", "unknown model_type_raw returns UNIMPLEMENTED");
+}
+
 }  // namespace
 
 int main() {
@@ -209,6 +275,7 @@ int main() {
     verify_model_type_resolution();
     verify_task_and_task_raw();
     verify_keep_media_option();
+    verify_mlx_audio_options();
   } catch (const std::exception& ex) {
     std::println(stderr, "FAIL: {}", ex.what());
     return 1;

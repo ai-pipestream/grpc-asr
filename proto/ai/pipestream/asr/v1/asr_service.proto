@@ -151,6 +151,9 @@ message TranscribeOptions {
   // media; streamed inputs hold no local file path so true is accepted as
   // a no-op on stream inputs, matching Docling.
   optional bool keep_media = 21;
+
+  // mlx-audio inline options (docling InlineAsrMlxAudioOptions). UNIMPLEMENTED here.
+  optional InlineAsrMlxAudioOptions mlx_audio = 22;
 }
 
 // Decoder settings for the local whisper.cpp engine.
@@ -284,6 +287,44 @@ enum AsrModelType {
   ASR_MODEL_TYPE_WHISPER_LARGE_TRANSFORMERS = 28;
   // Whisper turbo transformers selection.
   ASR_MODEL_TYPE_WHISPER_TURBO_TRANSFORMERS = 29;
+  // Whisper tiny mlx-whisper selection.
+  ASR_MODEL_TYPE_WHISPER_TINY_MLX_WHISPER = 30;
+  // Whisper small mlx-whisper selection.
+  ASR_MODEL_TYPE_WHISPER_SMALL_MLX_WHISPER = 31;
+  // Whisper medium mlx-whisper selection.
+  ASR_MODEL_TYPE_WHISPER_MEDIUM_MLX_WHISPER = 32;
+  // Whisper base mlx-whisper selection.
+  ASR_MODEL_TYPE_WHISPER_BASE_MLX_WHISPER = 33;
+  // Whisper large mlx-whisper selection.
+  ASR_MODEL_TYPE_WHISPER_LARGE_MLX_WHISPER = 34;
+  // Whisper turbo mlx-whisper selection.
+  ASR_MODEL_TYPE_WHISPER_TURBO_MLX_WHISPER = 35;
+  // Whisper tiny mlx-audio selection.
+  ASR_MODEL_TYPE_WHISPER_TINY_MLX_AUDIO = 36;
+  // Granite speech 4.1 2b plus mlx-audio selection.
+  ASR_MODEL_TYPE_GRANITE_SPEECH_4_1_2B_PLUS_MLX_AUDIO = 37;
+  // Granite speech 5.0 2b mlx-audio selection.
+  ASR_MODEL_TYPE_GRANITE_SPEECH_5_0_2B_MLX_AUDIO = 38;
+  // Granite speech 5.0 470m turboctc mlx-audio selection.
+  ASR_MODEL_TYPE_GRANITE_SPEECH_5_0_470M_TURBOCTC_MLX_AUDIO = 39;
+  // Nemotron 3.5 asr streaming mlx-audio selection.
+  ASR_MODEL_TYPE_NEMOTRON_3_5_ASR_STREAMING_MLX_AUDIO = 40;
+  // Nemotron speech streaming en 0.6b mlx-audio selection.
+  ASR_MODEL_TYPE_NEMOTRON_SPEECH_STREAMING_EN_0_6B_MLX_AUDIO = 41;
+  // Parakeet ctc 1.1b mlx-audio selection.
+  ASR_MODEL_TYPE_PARAKEET_CTC_1_1B_MLX_AUDIO = 42;
+  // Granite speech 4.1 2b plus transformers selection.
+  ASR_MODEL_TYPE_GRANITE_SPEECH_4_1_2B_PLUS_TRANSFORMERS = 43;
+  // Granite speech 5.0 2b transformers selection.
+  ASR_MODEL_TYPE_GRANITE_SPEECH_5_0_2B_TRANSFORMERS = 44;
+  // Granite speech 5.0 470m turboctc transformers selection.
+  ASR_MODEL_TYPE_GRANITE_SPEECH_5_0_470M_TURBOCTC_TRANSFORMERS = 45;
+  // Nemotron 3.5 asr streaming transformers selection.
+  ASR_MODEL_TYPE_NEMOTRON_3_5_ASR_STREAMING_TRANSFORMERS = 46;
+  // Nemotron speech streaming en 0.6b transformers selection.
+  ASR_MODEL_TYPE_NEMOTRON_SPEECH_STREAMING_EN_0_6B_TRANSFORMERS = 47;
+  // Parakeet ctc 1.1b transformers selection.
+  ASR_MODEL_TYPE_PARAKEET_CTC_1_1B_TRANSFORMERS = 48;
 }
 
 // Engine arm for ASR (docling AsrEngineConfig / inline vs API).
@@ -300,6 +341,8 @@ enum AsrEngineKind {
   ASR_ENGINE_KIND_NATIVE_WHISPER = 4;   // not served: UNIMPLEMENTED
   // Remote selection.
   ASR_ENGINE_KIND_REMOTE = 5;           // requires RemoteTranscriptionOptions
+  // MLX Audio selection (Apple Silicon, no torch); not served: UNIMPLEMENTED.
+  ASR_ENGINE_KIND_MLX_AUDIO = 6;
 }
 
 // Options for a Transformers ASR backend; unavailable in this collector.
@@ -334,6 +377,19 @@ message InlineAsrMlxWhisperOptions {
 message InlineAsrNativeWhisperOptions {
   // Whether later windows are conditioned on previous text.
   optional bool condition_on_previous_text = 1;
+}
+
+// Options for the mlx-audio ASR backend; unavailable in this collector.
+message InlineAsrMlxAudioOptions {
+  optional string language = 1;
+  optional int32 max_new_tokens = 2;  // default 1024
+  optional string prompt = 3;
+  optional string revision = 4;       // default "main"
+  repeated string supported_devices = 5;  // device names, open
+  optional Task task = 6;
+  optional string task_raw = 7;
+  optional bool transformers_fallback = 8;
+  optional bool trust_remote_code = 9;
 }
 
 // Options for a remote, OpenAI-compatible transcription service: the
