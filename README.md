@@ -51,10 +51,17 @@ APIs share loaded weights and concurrency limits. The media-to-worker call uses
 an in-process gRPC channel by default; `GRPC_ASR_WORKER_TARGET=host:port`
 selects a separately deployed worker using the same typed contract. `GRPC_ASR_STREAM_MODEL`
 selects a loaded model for the window worker (defaults to the first loaded model).
-`GRPC_ASR_STREAM_BACKEND=parakeet` instead selects the native CPU Parakeet
+`GRPC_ASR_STREAM_BACKEND=parakeet` instead selects the native Parakeet
 adapter, with weights at `GRPC_ASR_PARAKEET_MODEL_PATH`; the existing collector
 API continues to serve its configured Whisper models. Parakeet supports
-transcription, not translation or language hints.
+transcription, not translation or language hints. It runs where the Whisper
+pool runs: on the CPU under `GRPC_ASR_BACKEND=cpu`, and on the same CUDA
+device under `cuda`, where startup runs one second of silence through it and
+fails unless every compute node of its encoder, predictor and joint graphs
+ran on the device (`grpc-asr placement: <id> (Parakeet) full graph on
+CUDA<n> (...)`). Under `openvino` it stops startup: Parakeet has not been
+qualified on ggml's OpenVINO backend. The Silero VAD runs on the CPU in every image,
+one model state per stream, and its placement line says so.
 
 Speech requests select fixed windows or speech-aware boundaries. Mount Silero
 weights and set `GRPC_ASR_VAD_MODEL_PATH` for speech-aware chunking. Maximum
@@ -417,8 +424,8 @@ to end.
 
 `full` uses whisper.cpp's flash-attention graphs, the only form the backend
 translates completely. The Whisper models of the pool are what moves to the
-device; the Parakeet streaming backend and Silero VAD are separate models
-that whisper.cpp runs on CPU in every image. Graphs compile on first use, so the first boot of a
+device. The Parakeet streaming backend cannot run under `openvino` (startup
+stops), and the Silero VAD runs on the CPU. Graphs compile on first use, so the first boot of a
 model is slow; `GRPC_ASR_OPENVINO_CACHE_DIR` on a volume keeps the compiled
 graphs. In `full` mode a cached graph is stored with its weights (OpenVINO's
 `OPTIMIZE_SPEED` cache), so the directory grows to about the size of the
@@ -460,7 +467,10 @@ The CUDA image has the same receipt, `scripts/test/gpu-placement-cuda-test.sh
 without one, requires startup to fail with no GPU in the container, with
 `GRPC_ASR_CUDA_DEVICE` one past the last card and with warmup off, then
 requires the whole-graph placement line on `CUDA<n>` for every model, a zero
-off-device counter, and GPU memory held by the server process. On a CUDA
+off-device counter, and GPU memory held by the server process. With
+`GRPC_ASR_PARAKEET_MODEL` naming a Parakeet file it then boots with Parakeet
+as the streaming model and requires its encoder, predictor and joint graphs
+whole on the device and more GPU memory than Whisper alone. On a CUDA
 host with the driver, `placement-test` covers the same cases in process.
 
 Published tags: the CPU image (`:latest-cpu` and versioned `-cpu` tags) is a

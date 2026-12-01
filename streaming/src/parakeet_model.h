@@ -1,10 +1,26 @@
 #pragma once
 #include "speech.h"
+#include "ggml-backend.h"
 namespace media {
+// Where the native Parakeet graph runs: the CPU, or a ggml GPU device given by
+// its index among GPU-type devices (how parakeet_context_params counts).
+// `backend` is what the hypotheses report as their execution backend.
+struct ParakeetDevice {
+  bool use_gpu = false;
+  int gpu_index = 0;
+  std::string backend = "cpu";
+};
 class ParakeetModel final : public SpeechBackend {
  public:
-  ParakeetModel(std::span<const char> model, std::string model_id, int threads);
+  ParakeetModel(std::span<const char> model, std::string model_id, int threads,
+                ParakeetDevice device = {});
   ~ParakeetModel() override;
+  // True when the model's state opened `device` (parakeet.cpp runs on the CPU
+  // alone when the selected GPU fails to initialize).
+  bool opened(ggml_backend_dev_t device) const;
+  // One inference over a second of silence, so every graph has run once.
+  void warmup();
+  std::string execution_backend() const override;
   void validate_options(const mediapb::SpeechOptions&) const override;
   std::vector<mediapb::TranscriptSegment> infer(const SpeechWindow&, uint32_t,
       const mediapb::SpeechOptions&, const std::function<bool()>&) override;

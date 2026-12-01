@@ -119,6 +119,7 @@ include(cmake/PatchWhisperPlacement.cmake)
 include(cmake/PatchGgmlOpenvino.cmake)
 include(streaming/cmake/PatchGgmlDepthwise.cmake)
 include(streaming/cmake/PatchParakeetContext.cmake)
+include(cmake/PatchParakeetPlacement.cmake)
 option(GRPC_ASR_QUALIFY_MODELS "Require the full speech qualification model set" OFF)
 if(GRPC_ASR_QUALIFY_MODELS)
   set(MEDIA_TEST_MODEL "${PROJECT_SOURCE_DIR}/models/ggml-tiny.en.bin" CACHE FILEPATH "" FORCE)
@@ -212,8 +213,10 @@ add_library(asr_core STATIC
 target_include_directories(asr_core PUBLIC src)
 target_include_directories(asr_core SYSTEM PRIVATE third_party/miniaudio)
 target_compile_definitions(asr_core PRIVATE GRPC_ASR_VERSION="${PROJECT_VERSION}")
+# parakeet: src/engine/placement.cpp installs the observer of the patched
+# parakeet.cpp (cmake/PatchParakeetPlacement.cmake).
 target_link_libraries(asr_core
-  PUBLIC asr_proto whisper Threads::Threads OpenSSL::Crypto CURL::libcurl
+  PUBLIC asr_proto whisper parakeet Threads::Threads OpenSSL::Crypto CURL::libcurl
   PRIVATE asr_flags)
 if(GRPC_ASR_OPENVINO)
   target_compile_definitions(asr_core PRIVATE GRPC_ASR_OPENVINO_BUILD)

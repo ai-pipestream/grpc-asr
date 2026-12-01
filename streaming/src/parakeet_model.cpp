@@ -1,5 +1,7 @@
 #include "parakeet_model.h"
 #include "parakeet.h"
+// Defined in the pinned whisper.cpp by cmake/PatchParakeetPlacement.cmake.
+extern "C" bool asr_parakeet_state_has_device(parakeet_state* state, ggml_backend_dev_t device);
 #include <algorithm>
 #include <cmath>
 #include <exception>
@@ -12,18 +14,22 @@ struct ParakeetModel::Impl {
   parakeet_state* state = nullptr;
   std::string hash, id;
   int threads;
+  ParakeetDevice device;
   std::mutex mutex;
   ~Impl() { if (state) parakeet_free_state(state); if (context) parakeet_free(context); }
 };
-ParakeetModel::ParakeetModel(std::span<const char> model, std::string model_id, int threads)
+ParakeetModel::ParakeetModel(std::span<const char> model, std::string model_id, int threads,
+                             ParakeetDevice device)
     : impl_(std::make_unique<Impl>()) {
   if (model.empty() || model_id.empty() || threads < 1 || threads > 64)
     throw std::invalid_argument("invalid speech model configuration");
   impl_->id = std::move(model_id);
   impl_->threads = threads;
   impl_->hash = sha256(std::string(model.data(), model.size()));
+  impl_->device = std::move(device);
   auto parameters = parakeet_context_default_params();
-  parameters.use_gpu = false;
+  parameters.use_gpu = impl_->device.use_gpu;
+  parameters.gpu_device = impl_->device.gpu_index;
   impl_->context = parakeet_init_from_buffer_with_params_no_state(
       const_cast<char*>(model.data()), model.size(), parameters);
   if (!impl_->context) throw std::runtime_error("native Parakeet model load failed");
@@ -31,6 +37,17 @@ ParakeetModel::ParakeetModel(std::span<const char> model, std::string model_id, 
   if (!impl_->state) throw std::runtime_error("native Parakeet state allocation failed");
 }
 ParakeetModel::~ParakeetModel() = default;
+bool ParakeetModel::opened(ggml_backend_dev_t device) const {
+  return asr_parakeet_state_has_device(impl_->state, device);
+}
+std::string ParakeetModel::execution_backend() const { return impl_->device.backend; }
+void ParakeetModel::warmup() {
+  SpeechWindow window{.number = 0, .first_sample = 0, .first_new_sample = 0,
+                      .boundary = WindowBoundary::End, .samples = std::vector<float>(16000, 0.0f)};
+  mediapb::SpeechOptions options;
+  options.set_model_id(impl_->id);
+  (void)infer(window, 0, options, [] { return false; });
+}
 const std::string& ParakeetModel::model_hash() const { return impl_->hash; }
 const std::string& ParakeetModel::model_id() const { return impl_->id; }
 int ParakeetModel::threads() const { return impl_->threads; }

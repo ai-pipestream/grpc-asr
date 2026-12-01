@@ -5,6 +5,7 @@
 #include "parakeet_model.h"
 #include <cstdlib>
 #include <fstream>
+#include <print>
 namespace asr {
 namespace {
 std::string env(const char* name, std::string fallback = {}) {
@@ -21,6 +22,11 @@ std::string weights(const std::string& path, size_t cap) {
   file.seekg(0);
   if (!file.read(data.data(), length)) throw std::runtime_error("cannot read streaming model file");
   return data;
+}
+std::string joined(const std::vector<std::string>& lines) {
+  std::string text;
+  for (const auto& line : lines) text += (text.empty() ? "" : "; ") + line;
+  return text;
 }
 }
 void count_streaming_failures_in_metrics() {
@@ -40,14 +46,58 @@ StreamingRuntime::StreamingRuntime(engine::ModelPool& pool, const Config& config
     if (!pool.has_model(id)) throw std::invalid_argument("GRPC_ASR_STREAM_MODEL is not loaded in the pool");
     backend_ = std::make_unique<engine::StreamBackend>(pool, config, id);
   } else if (kind == "parakeet") {
+    // Parakeet runs where GRPC_ASR_BACKEND puts Whisper, or the server does
+    // not start (#35): on CUDA with every graph node on the device, on the
+    // CPU when the CPU was asked for, and never under OpenVINO, which has no
+    // qualified Parakeet path.
+    if (pool.backend() == "openvino") {
+      throw std::invalid_argument(
+          "GRPC_ASR_STREAM_BACKEND=parakeet cannot run with GRPC_ASR_BACKEND=openvino: Parakeet "
+          "has no qualified OpenVINO path; use GRPC_ASR_BACKEND=cuda or cpu");
+    }
     auto data = weights(env("GRPC_ASR_PARAKEET_MODEL_PATH"), UINT64_C(8589934592));
-    backend_ = std::make_unique<::media::ParakeetModel>(std::span<const char>(data),
-        env("GRPC_ASR_STREAM_MODEL", "parakeet"), config.threads);
+    const auto id = env("GRPC_ASR_STREAM_MODEL", "parakeet");
+    if (pool.backend() == "cuda") {
+      const engine::CudaGgmlDevice cuda = engine::find_cuda_ggml_device(config.cuda_device);
+      parakeet_recorder_ = std::make_unique<engine::PlacementRecorder>(
+          cuda.device, engine::RecordedModel::kParakeet);
+      auto model = std::make_unique<::media::ParakeetModel>(
+          std::span<const char>(data), id, config.threads,
+          ::media::ParakeetDevice{.use_gpu = true, .gpu_index = cuda.gpu_index, .backend = "cuda"});
+      if (!model->opened(cuda.device)) {
+        throw std::runtime_error("GRPC_ASR_STREAM_BACKEND=parakeet: the Parakeet state did not open " +
+                                 cuda.name + "; parakeet.cpp fell back to CPU");
+      }
+      model->warmup();
+      const auto strays = parakeet_recorder_->violations();
+      if (!strays.empty()) {
+        throw std::runtime_error("GRPC_ASR_STREAM_BACKEND=parakeet: model '" + id +
+                                 "' does not run completely on " + cuda.name + ": " + joined(strays) +
+                                 " (compute nodes on the device: " + parakeet_recorder_->summary() +
+                                 ")");
+      }
+      std::println("grpc-asr placement: {} (Parakeet) full graph on {} ({}); compute nodes on the "
+                   "device: {}",
+                   id, cuda.name, cuda.description, parakeet_recorder_->summary());
+      parakeet_recorder_->take();
+      // From here a node that leaves the device is counted in
+      // grpc_asr_whisper_off_device_nodes_total and logged once.
+      parakeet_recorder_->arm();
+      backend_ = std::move(model);
+    } else {
+      backend_ = std::make_unique<::media::ParakeetModel>(std::span<const char>(data), id,
+                                                          config.threads);
+      std::println("grpc-asr placement: {} (Parakeet) full graph on CPU (GRPC_ASR_BACKEND=cpu)", id);
+    }
   } else throw std::invalid_argument("GRPC_ASR_STREAM_BACKEND must be whisper or parakeet");
   worker_ = std::make_unique<::media::SpeechWorker>(*backend_, registry_.machine_id());
   // The public worker and media APIs share an in-process gRPC channel.
   // It becomes ready immediately after the canonical server starts.
   auto vad = weights(env("GRPC_ASR_VAD_MODEL_PATH"), 4 * 1024 * 1024);
+  if (!vad.empty()) {
+    // Not moved to the GPU: one small model state per stream (#35).
+    std::println("grpc-asr placement: VAD (Silero v5.1.2) on CPU, one model state per stream");
+  }
   const auto target = env("GRPC_ASR_WORKER_TARGET");
   if (target.empty())
     pipeline_ = std::make_unique<::media::SpeechPipelineFactory>(channel_.get_future().share(),

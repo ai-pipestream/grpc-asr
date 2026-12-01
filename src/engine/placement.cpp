@@ -14,6 +14,8 @@ extern "C" {
 typedef void (*asr_whisper_placement_fn)(void* user, const char* stage, ggml_backend_sched_t sched,
                                          ggml_cgraph* graph);
 void asr_whisper_set_placement_observer(asr_whisper_placement_fn fn, void* user);
+// Defined in the pinned whisper.cpp by cmake/PatchParakeetPlacement.cmake.
+void asr_parakeet_set_placement_observer(asr_whisper_placement_fn fn, void* user);
 }
 
 namespace asr::engine {
@@ -62,12 +64,28 @@ void record_graph_placement(StagePlacement& stage, ggml_backend_dev_t required,
     }
 }
 
-PlacementRecorder::PlacementRecorder(ggml_backend_dev_t required) : required_(required) {
-    asr_whisper_set_placement_observer(&PlacementRecorder::observe, this);
+PlacementRecorder::PlacementRecorder(ggml_backend_dev_t required, RecordedModel model)
+    : required_(required), model_(model) {
+    if (model_ == RecordedModel::kParakeet) {
+        asr_parakeet_set_placement_observer(&PlacementRecorder::observe, this);
+    } else {
+        asr_whisper_set_placement_observer(&PlacementRecorder::observe, this);
+    }
 }
 
 PlacementRecorder::~PlacementRecorder() {
-    asr_whisper_set_placement_observer(nullptr, nullptr);
+    if (model_ == RecordedModel::kParakeet) {
+        asr_parakeet_set_placement_observer(nullptr, nullptr);
+    } else {
+        asr_whisper_set_placement_observer(nullptr, nullptr);
+    }
+}
+
+std::span<const std::string_view> PlacementRecorder::expected_stages() const {
+    if (model_ == RecordedModel::kParakeet) {
+        return kParakeetStages;
+    }
+    return kWhisperStages;
 }
 
 void PlacementRecorder::observe(void* user, const char* stage, ggml_backend_sched_t sched,
@@ -106,7 +124,7 @@ std::map<std::string, StagePlacement, std::less<>> PlacementRecorder::stages() c
 std::vector<std::string> PlacementRecorder::violations() const {
     const auto seen = stages();
     std::vector<std::string> problems;
-    for (const std::string_view name : kWhisperStages) {
+    for (const std::string_view name : expected_stages()) {
         const auto found = seen.find(name);
         if (found == seen.end() || found->second.compute_nodes == 0) {
             problems.push_back(std::string(name) + ": the graph was never computed");
@@ -123,7 +141,7 @@ std::vector<std::string> PlacementRecorder::violations() const {
 std::string PlacementRecorder::summary() const {
     const auto seen = stages();
     std::string text;
-    for (const std::string_view name : kWhisperStages) {
+    for (const std::string_view name : expected_stages()) {
         const auto found = seen.find(name);
         const StagePlacement stage = found == seen.end() ? StagePlacement{} : found->second;
         if (!text.empty()) {

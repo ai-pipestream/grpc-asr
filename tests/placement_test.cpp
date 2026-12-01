@@ -16,6 +16,7 @@
 #include <print>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "config.h"
 #include "engine/model_pool.h"
@@ -200,6 +201,28 @@ void verify_whisper_stages(const std::string& model) {
     }
 }
 
+// A Parakeet recorder (#35) checks Parakeet's three graphs, not Whisper's
+// four, and installs its own observer beside a Whisper recorder: before any
+// graph runs, each of the three is reported as never computed.
+void verify_parakeet_stages() {
+    ggml_backend_dev_t cpu_device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    PlacementRecorder whisper(cpu_device);
+    PlacementRecorder parakeet(cpu_device, asr::engine::RecordedModel::kParakeet);
+    const std::vector<std::string> missing = parakeet.violations();
+    require(missing.size() == 3, "three Parakeet graphs are expected (got " +
+                                     std::to_string(missing.size()) + ")");
+    for (const char* stage : {"encoder", "predictor", "joint"}) {
+        bool named = false;
+        for (const std::string& line : missing) {
+            named |= line == std::string(stage) + ": the graph was never computed";
+        }
+        require(named, std::string("the Parakeet ") + stage + " graph is expected");
+    }
+    require(parakeet.summary() == "encoder 0/0, predictor 0/0, joint 0/0",
+            "the Parakeet summary lists its own graphs: " + parakeet.summary());
+    require(whisper.violations().size() == 4, "the Whisper recorder still expects four graphs");
+}
+
 // A pool asked for a CUDA device runs every Whisper node there or does not
 // start. Before #34 a device index past the last card loaded the model on
 // the CPU while the server reported "cuda".
@@ -244,6 +267,7 @@ int main() {
         verify_graph_accounting();
         verify_ftypes();
         verify_cuda_device_lookup();
+        verify_parakeet_stages();
         const char* model = env_or_null("GRPC_ASR_TEST_MODEL");
         if (model == nullptr || slurp(model).empty()) {
             return missing_model_input("no model weights at $GRPC_ASR_TEST_MODEL");

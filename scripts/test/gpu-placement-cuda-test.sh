@@ -24,7 +24,10 @@
 #   4. with the GPU: every loaded model must log "full graph on CUDA<n>
 #      (<card name>)" with all compute nodes of all four Whisper graphs on
 #      the device, the off-device counter must read 0, and nvidia-smi must
-#      list the server process with GPU memory.
+#      list the server process with GPU memory;
+#   5. with GRPC_ASR_PARAKEET_MODEL set (#35): the same with Parakeet as the
+#      streaming model, with the compute nodes of its encoder, predictor and
+#      joint graphs on the device, and more GPU memory in use than in step 4.
 set -euo pipefail
 image=${1:?cuda image}
 models=${2:?models dir}
@@ -133,4 +136,46 @@ held=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nou
 [ -n "$held" ] && [ "$held" -gt 0 ] || fail "nvidia-smi lists no GPU memory for the server process"
 echo "GPU memory held by the server after warmup: $held MiB"
 docker rm -f "$server" >/dev/null
+
+# Step 5: Parakeet as the streaming model, when GRPC_ASR_PARAKEET_MODEL names
+# a ggml Parakeet file.
+if [ -n "${GRPC_ASR_PARAKEET_MODEL:-}" ]; then
+  parakeet_dir=$(cd "$(dirname "$GRPC_ASR_PARAKEET_MODEL")" && pwd)
+  parakeet_file=$(basename "$GRPC_ASR_PARAKEET_MODEL")
+  echo "== boot with the GPU and Parakeet as the streaming model"
+  docker run -d --name "$server" -p 127.0.0.1::9464 "${run_args[@]}" "${base_env[@]}" \
+    -v "$parakeet_dir:/parakeet:ro" -e GRPC_ASR_STREAM_BACKEND=parakeet \
+    -e "GRPC_ASR_PARAKEET_MODEL_PATH=/parakeet/$parakeet_file" --gpus all "$image" >/dev/null
+  listening=false
+  for _ in $(seq 1 600); do
+    if docker logs "$server" 2>&1 | grep -q "grpc-asr listening on"; then listening=true; break; fi
+    [ "$(docker inspect -f '{{.State.Running}}' "$server")" = true ] || break
+    sleep 1
+  done
+  [ "$listening" = true ] || fail "server with Parakeet did not come up"
+  docker logs "$server" > "$work/parakeet.log" 2>&1
+  grep -E "\(Parakeet\)|VAD" "$work/parakeet.log" || true
+  line=$(grep "^grpc-asr placement: .* (Parakeet) full graph on CUDA[0-9]* (" "$work/parakeet.log" || true)
+  [ -n "$line" ] || fail "no Parakeet placement line on CUDA"
+  echo "$line" | awk '
+    {
+      counts = $0; sub(/.*compute nodes on the device: /, "", counts)
+      n = split(counts, stage, ", ")
+      if (n != 3) { print "expected encoder, predictor and joint: " $0; exit 1 }
+      split("encoder predictor joint", want, " ")
+      for (i = 1; i <= n; i++) {
+        split(stage[i], part, " "); split(part[2], frac, "/")
+        if (part[1] != want[i] || frac[1] != frac[2] || frac[2] + 0 <= 0) {
+          print "graph " want[i] " is not fully on the device: " $0; exit 1
+        }
+      }
+    }' || fail "Parakeet placement is not complete"
+  pid=$(docker inspect -f '{{.State.Pid}}' "$server")
+  with_parakeet=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits |
+                  awk -F', ' -v pid="$pid" '$1 == pid { print $2 }')
+  [ -n "$with_parakeet" ] && [ "$with_parakeet" -gt "$held" ] ||
+    fail "GPU memory with Parakeet (${with_parakeet:-none} MiB) is not above Whisper only ($held MiB)"
+  echo "GPU memory with Parakeet: $with_parakeet MiB"
+  docker rm -f "$server" >/dev/null
+fi
 echo "gpu-placement-cuda: ok"
