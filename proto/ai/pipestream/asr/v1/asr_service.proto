@@ -145,6 +145,12 @@ message TranscribeOptions {
   // or enum names) resolve onto `task`; a conflict with `task` or an unknown
   // non-empty value fails with INVALID_ARGUMENT.
   optional string task_raw = 20;
+
+  // Keep the input media reference on the transcript track when supported
+  // (Docling AsrPipelineOptions.keep_media). Unset or false does not keep
+  // media; streamed inputs hold no local file path so true is accepted as
+  // a no-op on stream inputs, matching Docling.
+  optional bool keep_media = 21;
 }
 
 // Decoder settings for the local whisper.cpp engine.
