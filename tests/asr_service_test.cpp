@@ -1811,6 +1811,26 @@ void verify_service_info(const std::shared_ptr<grpc::Channel>& channel) {
     require(!info.version().empty(), "version reported");
     require(!info.whisper_version().empty(), "whisper version reported");
     require(info.backend() == "cpu", "backend reported");
+    require(info.has_backend_enum() && info.backend_enum() == asrv1::COMPUTE_BACKEND_CPU,
+            "backend_enum reported for cpu");
+    {
+        asrv1::GetServiceInfoResponse cuda_info;
+        asr::populate_service_info_backend("cuda", &cuda_info);
+        require(cuda_info.backend() == "cuda" && cuda_info.has_backend_enum() &&
+                    cuda_info.backend_enum() == asrv1::COMPUTE_BACKEND_CUDA,
+                "cuda maps to COMPUTE_BACKEND_CUDA");
+
+        asrv1::GetServiceInfoResponse ov_info;
+        asr::populate_service_info_backend("openvino", &ov_info);
+        require(ov_info.backend() == "openvino" && ov_info.has_backend_enum() &&
+                    ov_info.backend_enum() == asrv1::COMPUTE_BACKEND_OPENVINO,
+                "openvino maps to COMPUTE_BACKEND_OPENVINO");
+
+        asrv1::GetServiceInfoResponse unknown_info;
+        asr::populate_service_info_backend("vulkan", &unknown_info);
+        require(unknown_info.backend() == "vulkan" && !unknown_info.has_backend_enum(),
+                "unknown compute backend leaves backend_enum unset and preserves raw");
+    }
     require(info.models_size() == 1 && info.models(0) == "tiny.en", "models reported");
     require(info.max_media_bytes() > 0 && info.max_duration_ms() > 0, "caps reported");
     require(info.ui().title() == "ASR" && info.ui().path() == "/ui/asr" &&

@@ -1,12 +1,23 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
+#include <string_view>
 
 #include "ai/pipestream/asr/v1/asr_service.grpc.pb.h"
 #include "config.h"
 #include "engine/model_pool.h"
 
 namespace asr {
+
+// Maps a known compute backend string ("cpu", "cuda", "openvino") to its
+// typed enum, or std::nullopt when unknown.
+std::optional<ai::pipestream::asr::v1::ComputeBackend> parse_compute_backend(
+    std::string_view backend);
+
+// Populates `backend` (raw) and `backend_enum` (when known) on `response`.
+void populate_service_info_backend(std::string_view backend,
+                                   ai::pipestream::asr::v1::GetServiceInfoResponse* response);
 
 // Synchronous gRPC service. Each Transcribe stream runs on its own RPC
 // thread; heavy work is bounded by the model pool's per-model state

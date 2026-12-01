@@ -3,6 +3,7 @@
 // name; whisper.cpp-servable presets resolve to a model id.
 
 #include "engine/docling_asr_options.h"
+#include "service/asr_service.h"
 
 #include <print>
 #include <string>
@@ -264,6 +265,40 @@ void verify_mlx_audio_options() {
   expect_unimplemented(unknown_raw, "model_type_raw", "unknown model_type_raw returns UNIMPLEMENTED");
 }
 
+void verify_service_info_backend() {
+  const auto* backend_field = asrv1::GetServiceInfoResponse::descriptor()->FindFieldByNumber(3);
+  require(backend_field != nullptr && backend_field->name() == "backend",
+          "GetServiceInfoResponse.backend sits at tag 3");
+  const auto* enum_field = asrv1::GetServiceInfoResponse::descriptor()->FindFieldByNumber(15);
+  require(enum_field != nullptr && enum_field->name() == "backend_enum",
+          "GetServiceInfoResponse.backend_enum sits at tag 15");
+
+  for (const auto& [name, expected] :
+       {std::pair{"cpu", asrv1::COMPUTE_BACKEND_CPU},
+        std::pair{"cuda", asrv1::COMPUTE_BACKEND_CUDA},
+        std::pair{"openvino", asrv1::COMPUTE_BACKEND_OPENVINO}}) {
+    asrv1::GetServiceInfoResponse info;
+    asr::populate_service_info_backend(name, &info);
+    std::string wire;
+    require(info.SerializeToString(&wire), "GetServiceInfoResponse serializes");
+    asrv1::GetServiceInfoResponse decoded;
+    require(decoded.ParseFromString(wire), "GetServiceInfoResponse parses");
+    require(decoded.backend() == name && decoded.has_backend_enum() &&
+                decoded.backend_enum() == expected,
+            std::string("known backend sets both raw and backend_enum for ") + name);
+  }
+
+  asrv1::GetServiceInfoResponse unknown;
+  asr::populate_service_info_backend("vulkan", &unknown);
+  std::string wire;
+  require(unknown.SerializeToString(&wire), "unknown backend serializes");
+  asrv1::GetServiceInfoResponse decoded_unknown;
+  require(decoded_unknown.ParseFromString(wire), "unknown backend parses");
+  require(decoded_unknown.backend() == "vulkan" && !decoded_unknown.has_backend_enum() &&
+              decoded_unknown.backend_enum() == asrv1::COMPUTE_BACKEND_UNSPECIFIED,
+          "unknown backend sets only raw and leaves backend_enum unset");
+}
+
 }  // namespace
 
 int main() {
@@ -276,6 +311,7 @@ int main() {
     verify_task_and_task_raw();
     verify_keep_media_option();
     verify_mlx_audio_options();
+    verify_service_info_backend();
   } catch (const std::exception& ex) {
     std::println(stderr, "FAIL: {}", ex.what());
     return 1;

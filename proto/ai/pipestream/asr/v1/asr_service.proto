@@ -702,6 +702,18 @@ message DecodeWarning {
 // Request for GetServiceInfo. Empty by design.
 message GetServiceInfoRequest {}
 
+// Compute backend compiled into the ASR server process.
+enum ComputeBackend {
+  // Backend unspecified or not in the closed set; see `backend` for raw spelling.
+  COMPUTE_BACKEND_UNSPECIFIED = 0;
+  // CPU inference backend.
+  COMPUTE_BACKEND_CPU = 1;
+  // NVIDIA CUDA GPU inference backend.
+  COMPUTE_BACKEND_CUDA = 2;
+  // Intel OpenVINO inference backend.
+  COMPUTE_BACKEND_OPENVINO = 3;
+}
+
 // Build and capability facts for this server process.
 message GetServiceInfoResponse {
   // Semantic version of this server build.
@@ -709,7 +721,8 @@ message GetServiceInfoResponse {
   // whisper.cpp revision compiled into the binary.
   string whisper_version = 2;
   // Active compute backend: "cuda", "openvino", or "cpu". The backend
-  // is fixed at startup and never silently substituted.
+  // is fixed at startup and never silently substituted. Raw companion; prefer
+  // `backend_enum` when set.
   string backend = 3;
   // Model identifiers this process loaded at startup, e.g. "tiny.en".
   repeated string models = 4;
@@ -733,6 +746,9 @@ message GetServiceInfoResponse {
   // True when GRPC_ASR_REMOTE_ALLOWED_HOSTS is non-empty so
   // TranscribeOptions.remote requests are enabled on this server.
   bool remote_enabled = 14;
+  // Typed active compute backend when known; unset when unknown (`backend`
+  // holds the raw spelling).
+  optional ComputeBackend backend_enum = 15;
 }
 
 // Frontend advertisement. Same shape in every ai-pipestream grpc service:
