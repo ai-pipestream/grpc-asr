@@ -5,6 +5,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -35,21 +36,31 @@ struct StagePlacement {
 // The graphs whisper.cpp computes for one transcription, in order.
 inline constexpr std::string_view kWhisperStages[] = {"conv", "encoder", "cross", "decoder"};
 
+// The graphs parakeet.cpp computes for one transcription, in order
+// (cmake/PatchParakeetPlacement.cmake).
+inline constexpr std::string_view kParakeetStages[] = {"encoder", "predictor", "joint"};
+
+// Which patched model's graphs a recorder watches. Each has its own observer,
+// so a Whisper recorder and a Parakeet recorder can be installed together.
+enum class RecordedModel { kWhisper, kParakeet };
+
 // Adds one computed graph to `stage`: every compute node is looked up in the
 // scheduler and counted on `required` or under the backend that took it.
 // Must run after the graph was computed and before the scheduler is reset.
 void record_graph_placement(StagePlacement& stage, ggml_backend_dev_t required,
                             ggml_backend_sched_t sched, ggml_cgraph* graph);
 
-// Collects the scheduler's real node placement for every Whisper graph
-// computed in this process while the object is alive. ggml's scheduler hands
-// ops the selected device does not support to the CPU backend without a
-// word; this is how that gets noticed. One recorder at a time: it is the
-// observer of the patched whisper.cpp, installed before the first graph
-// runs. Safe to feed from several transcription threads.
+// Collects the scheduler's real node placement for every Whisper (or
+// Parakeet) graph computed in this process while the object is alive. ggml's
+// scheduler hands ops the selected device does not support to the CPU
+// backend without a word; this is how that gets noticed. One recorder per
+// model at a time: it is the observer of the patched whisper.cpp (or
+// parakeet.cpp), installed before the first graph runs. Safe to feed from
+// several transcription threads.
 class PlacementRecorder {
   public:
-    explicit PlacementRecorder(ggml_backend_dev_t required);
+    explicit PlacementRecorder(ggml_backend_dev_t required,
+                               RecordedModel model = RecordedModel::kWhisper);
     ~PlacementRecorder();
 
     PlacementRecorder(const PlacementRecorder&) = delete;
@@ -58,8 +69,9 @@ class PlacementRecorder {
     // Per-stage counts since construction or the last take().
     std::map<std::string, StagePlacement, std::less<>> stages() const;
 
-    // Empty when every Whisper stage was computed at least once since the
-    // last take() and each of its compute nodes ran on the required device.
+    // Empty when every stage of the recorded model was computed at least once
+    // since the last take() and each of its compute nodes ran on the required
+    // device.
     // Otherwise one line per problem, naming the stage, the op and the
     // backend that took it.
     std::vector<std::string> violations() const;
@@ -82,7 +94,10 @@ class PlacementRecorder {
     static void observe(void* user, const char* stage, ggml_backend_sched_t sched,
                         ggml_cgraph* graph);
 
+    std::span<const std::string_view> expected_stages() const;
+
     ggml_backend_dev_t required_;
+    RecordedModel model_;
     mutable std::mutex mutex_;
     std::map<std::string, StagePlacement, std::less<>> stages_;
     bool armed_ = false;

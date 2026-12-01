@@ -1,4 +1,5 @@
 #pragma once
+#include "engine/placement.h"
 #include "engine/stream_backend.h"
 #include "pipeline.h"
 #include "service.h"
@@ -17,6 +18,9 @@ class StreamingRuntime {
  private:
   ::media::Registry registry_;
   std::promise<std::shared_ptr<grpc::Channel>> channel_;
+  // Watches Parakeet's graphs on the CUDA device; declared before the model
+  // so it outlives every graph the model computes.
+  std::unique_ptr<engine::PlacementRecorder> parakeet_recorder_;
   std::unique_ptr<::media::SpeechBackend> backend_;
   std::unique_ptr<::media::SpeechWorker> worker_;
   std::unique_ptr<::media::SpeechPipelineFactory> pipeline_;
