@@ -12,11 +12,15 @@ namespace asr {
 // from what the operator wrote.
 struct Config {
     std::string listen_address = "0.0.0.0:50055";
-    // cuda | openvino | cpu. CUDA is the default and fails loud when this
+    // cuda | sycl | metal | openvino | cpu. CUDA is the default and fails loud when this
     // build or host cannot provide it; cpu is an explicit choice, never a
     // fallback.
     std::string backend = "cuda";
     int cuda_device = 0;
+    // GPU ordinal within the SYCL registry, not across all backend registries.
+    int sycl_device = 0;
+    // GPU ordinal within the Metal registry.
+    int metal_device = 0;
     // How the openvino backend runs Whisper:
     //   full     the whole graph (conv, encoder, cross-attention and decoder)
     //            on ggml's OpenVINO backend, from the plain ggml weights. A

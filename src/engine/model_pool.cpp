@@ -1,4 +1,5 @@
 #include "engine/model_pool.h"
+#include "engine/state_ownership.h"
 
 #include <condition_variable>
 #include <cstdlib>
@@ -168,6 +169,42 @@ ModelPool::ModelPool(const Config& config) : backend_(config.backend), warmed_up
         placement_ = "full graph on " + cuda.name + " (" + cuda.description + ")";
         std::println("grpc-asr cuda: GRPC_ASR_CUDA_DEVICE={} is ggml device {} ({})",
                      config.cuda_device, cuda.name, cuda.description);
+    } else if (backend_ == "sycl" || backend_ == "metal") {
+        const char* registry_name = backend_ == "sycl" ? "SYCL" : "MTL";
+        const int ordinal = backend_ == "sycl" ? config.sycl_device : config.metal_device;
+        if (!config.warmup) {
+            throw std::invalid_argument(
+                "GRPC_ASR_WARMUP=0 cannot be combined with GRPC_ASR_BACKEND=" + backend_ +
+                ": the warmup pass is where every Whisper graph is checked to run on the " +
+                registry_name + " device");
+        }
+        auto* registry = ggml_backend_reg_by_name(registry_name);
+        if (!registry) {
+            throw std::invalid_argument("requested " + backend_ + " backend is not built (available: " +
+                                        available_backends() + ")");
+        }
+        int global_gpu = 0, local_gpu = 0;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            auto* device = ggml_backend_dev_get(i);
+            const auto type = ggml_backend_dev_type(device);
+            if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) continue;
+            if (ggml_backend_dev_backend_reg(device) == registry && local_gpu++ == ordinal) {
+                required_device = device;
+                cparams.gpu_device = global_gpu;
+                break;
+            }
+            ++global_gpu;
+        }
+        if (!required_device) throw std::invalid_argument("requested " + backend_ + " GPU is unavailable");
+        const std::string device_name = ggml_backend_dev_name(required_device);
+        const std::string description = ggml_backend_dev_description(required_device);
+        requirement = "GRPC_ASR_BACKEND=" + backend_;
+        device_label = std::string(registry_name) + " device " + std::to_string(ordinal) + " (" +
+                       device_name + ", " + description + ")";
+        recorder_ = std::make_unique<PlacementRecorder>(required_device);
+        cparams.use_gpu = true;
+        placement_ = "full graph on " + device_name + " (" + description + ")";
+        std::println("grpc-asr selected {} device: {} ({})", backend_, description, device_name);
     } else if (backend_ == "openvino") {
         if (!openvino_built()) {
             throw std::invalid_argument(
