@@ -28,8 +28,11 @@ rpc GetServiceInfo(GetServiceInfoRequest) returns (GetServiceInfoResponse);
 
 Options on the first message: `model` (`tiny`, `small`, `medium`,
 `large-v3`, `distil-large-v3`, and the rest of the Whisper family),
-`language` (empty means detect), `task` / `task_raw` (`transcribe` by default, or
-`translate`), `word_timestamps`, `emit_keyframes` (video only),
+`language` (empty or `auto` means detect; an English-only model such as
+`tiny.en` never detects, so empty means English there, and another
+language, or a language whisper does not know, is `INVALID_ARGUMENT`),
+`task` / `task_raw` (`transcribe` by default, or `translate`, which an
+English-only model refuses with `INVALID_ARGUMENT`), `word_timestamps`, `emit_keyframes` (video only),
 `keyframe_interval_seconds`, `diarize` (speaker turns; a model without
 speaker-turn training never predicts one), `filename` (names the folded
 Document and provides extension fallback when magic sniffing is inconclusive),
@@ -41,7 +44,14 @@ and `remote` (allowlisted outbound OpenAI-compatible transcription).
 Events, in order:
 
 1. `MediaInfo`: duration, codec, sample rate, channels, video present,
-   `ContainerFamily`
+   `ContainerFamily`, and `probe_state`. The sample rate, the channel
+   count and the video flag are facts only when `probe_state` is
+   `MEDIA_PROBE_STATE_PROBED` (a decoded audio header, or ffprobe). On the
+   live pipe path and for a remote endpoint nothing reads the streams, so
+   the state is `MEDIA_PROBE_STATE_NOT_PROBED`, those fields stay at their
+   zero values, and the folded Document leaves `Document.media`'s
+   `sample_rate_hz`, `channels` and `has_video` unset rather than
+   recording zeros.
 2. `PartialSegment` / `FinalSegment`: index, start_ms, end_ms, text,
    optional words, avg logprob, `no_speech_prob`, `suppressed`, `channel`,
    `speaker_id`, `language`
@@ -50,7 +60,37 @@ Events, in order:
    `emit_document`)
 5. `TranscriptComplete`: primary `language`, distinct `languages`, duration,
    segment/token/keyframe counts, effective `window_seconds`,
-   `segment_count_by_channel`
+   `segment_count_by_channel`, and `decode_warnings`
+
+Media that is cut short or corrupt in the middle is still transcribed as
+far as it can be read, and the stream still ends OK: the readable part is
+worth having. What was lost is on the trailer as typed `DecodeWarning`
+entries, at most one per code, never as an OK with nothing said:
+
+- `DECODE_WARNING_CODE_DECODER_ERRORS`: ffmpeg runs without `-xerror`, so
+  it skips a corrupt packet or a frame the file ends inside, prints one
+  error line each and exits 0. `error_count` is how many lines it printed
+  and `message` is the first of them. (`-xerror` was not the fix: it stops
+  at the first decoder error and drops everything after it, and it does
+  not see container errors such as "File ended prematurely" at all.)
+  Two lines are not counted: the raw PCM muxer's "non monotonically
+  increasing dts" and "pts < dts" notes. That muxer writes no timestamps,
+  so libavformat logs the complaint and writes the packet all the same;
+  no sample is lost, and a recording whose clock restarts draws one per
+  packet.
+- `DECODE_WARNING_CODE_SHORTER_THAN_DECLARED`: the media states how much
+  audio it holds and more than a second less was decoded.
+  `declared_duration_ms` and `decoded_duration_ms` are the two lengths.
+  Checked where the header states a length: wav (data chunk size), flac
+  (STREAMINFO) and probed mp4/mov (the audio track's own duration). Other
+  containers have their duration measured or estimated by ffprobe from the
+  bytes that are present, which cannot show a cut and would report false
+  ones (a raw AAC estimate is off by several percent on a whole file).
+
+A stream cut at a clean frame boundary in a container that states no length
+(ogg, mpeg-ts, mpeg-ps, mp3) leaves nothing to detect and is not reported.
+`grpc_asr_decode_warnings_total{code}` counts the transcripts that ended
+with each warning.
 
 ### 3a. Consolidated media and worker APIs
 
@@ -119,10 +159,22 @@ Validation and endpoint authorization run before any media byte is decoded:
   within one poll interval (`CANCELLED`). Request headers (such as
   `Authorization`) are never logged or echoed in error messages. Upstream
   responses above 16 MiB fail `RESOURCE_EXHAUSTED`, timeouts fail
-  `DEADLINE_EXCEEDED`, HTTP 4xx payloads naming an invalid request field fail
-  `INVALID_ARGUMENT`, and other non-2xx or transport errors fail `UNAVAILABLE`.
+  `DEADLINE_EXCEEDED`, HTTP 400, 404, 413, 415 and 422 payloads naming an
+  invalid request field fail `INVALID_ARGUMENT`, and other non-2xx (a 401, 403
+  or 429 whatever field its body mentions) or transport errors fail
+  `UNAVAILABLE`.
   `verbose_json` segments and words map onto `FinalSegment` and
   `TranscriptComplete`, feeding `AsrDocumentFold` identically to local Whisper.
+- **A 2xx is a transcript only when it has the shape of one.** The reply must
+  be a JSON object with `segments` (an array) or `text` (a string); every
+  segment must be an object with a numeric `start` and `end` and its `text`;
+  every entry of a `words` array must be an object with its text and a numeric
+  `start` and `end`. Anything else (an error object sent with 200, a segment
+  without times) fails `UNAVAILABLE` "malformed response" naming the position
+  and the key, never the reply's own text, and no segment of it is emitted: a
+  missing time is never read as 0 ms and no entry is skipped. `null` counts as
+  absent. Text with no segment to carry it (`response_format=json`, or an
+  empty `segments` beside it) becomes one segment spanning the media.
 
 ## 4. Mapping to Document (implemented in-repo)
 
@@ -136,13 +188,14 @@ and emits the Document immediately before the `TranscriptComplete` trailer.
 |---|---|
 | final segment | `TextItem` (label TEXT) in `Document.texts` (segments with `suppressed = true` are skipped); `Document.body.children` orders all text and picture refs chronologically by `(prov[0].time.start_ms, picture_before_text, channel)` and `TranscriptComplete` canonicalizes `Document.texts`, `Document.pictures`, and `Document.media.speakers` to that order so concurrent per-channel workers produce byte-identical Documents |
 | segment timing | `prov[0].time = TimeSpan{start_ms, end_ms}`, plus the item's whole-text charspan. Time is a locator, so it belongs in provenance; media has no pages, so `page_no` stays 0 and no box is invented. `TrackSource{start_time, end_time}` in seconds stays alongside for consumers that already read it, and keeps its 1 ms epsilon where the schema requires `end > start` strictly |
-| words | one further `ProvenanceItem` each, in reading order: the word's own `TimeSpan` and its charspan (Unicode code points) inside the item text. On by default, `GRPC_ASR_DOCUMENT_WORD_PROVENANCE=0` off. Per-word probabilities stay on the typed stream: the schema has no per-word confidence slot |
+| words | one further `ProvenanceItem` each, in reading order: the word's own `TimeSpan` and its charspan (Unicode code points) inside the item text. On by default, `GRPC_ASR_DOCUMENT_WORD_PROVENANCE=0` off. The word's probability is the entry's `confidence` (0 to 1), left unset when the engine gave none (`Word.probability` 0): unknown, not zero |
 | speaker | `TimeSpan.speaker` on the segment and its words (`S1..Sn`, `C1..Cn` under `CHANNEL_MODE_PER_CHANNEL`, or `C1-S1..`), with distinct labels for speakers who actually produced spoken text registered in `Document.media.speakers` in first-appearance order |
 | segment confidence | `CollectorSource.confidence` (`exp(avg_logprob)`, a rescaled decoder score) plus `CollectorSource.raw_score` carrying the avg logprob verbatim, with `raw_score_kind = "avg_logprob"` naming it. A segment that scored no token claims none of the three and no sentinel is written for the absence; a score of 0 is a value, not a gap |
 | keyframe | `PictureItem` plus `ImageRef{mimetype, size, uri: "keyframe:<timestamp_ms>"}`, a pointer at the typed event. PNG bytes are never embedded, so the Document stays one bounded message. Its `prov[0].time` is the true instant, a zero-length span |
 | language | `TextItemBase.meta.language` per segment; `body.meta.language` (`code` enum, `code_raw`, `created_by`) and `Document.source_meta.language` when the transcript has at most one language (left unset when `TranscriptComplete.languages` has two or more) |
-| MediaInfo / trailer | `Document.media{duration_ms, codec}` for the typed facts, `body.meta` `asr.*` custom fields for the rest |
-| source identity | `Document.name` and `DocumentOrigin{filename, mimetype, binary_hash}` from `TranscribeOptions.filename` (basename; a name derived from the sniffed container when absent), the sniffed family, and the incremental FNV-1a content hash of the upload |
+| MediaInfo / trailer | typed fields of `Document.media`, each set only when it is known: `codec` (audio), `sample_rate_hz`, `channels`, `has_video`, `video_codec` (the four stream facts only when `probe_state` is `PROBED`), `declared_duration_ms` (what the container states), `duration_ms` (what was decoded, from the trailer) and `token_count` (left unset when the trailer counts zero tokens beside transcript text, which is a count nobody took). Nothing about the media is written to `body.meta.custom_fields` |
+| decode warnings | one `Document.warnings` entry per `TranscriptComplete.decode_warnings` entry, with `source.collector = "asr"`: `DECODER_ERRORS` as `WARNING_CODE_SOURCE_STRUCTURE_MALFORMED` (`count` = error lines, message = the decoder's first complaint), `SHORTER_THAN_DECLARED` as `WARNING_CODE_SOURCE_INPUT_INCOMPLETE` with `duration_kept_ms` (decoded) and `duration_total_ms` (what the media states); a code this build does not know keeps its words under `WARNING_CODE_UNSPECIFIED` |
+| source identity | `Document.name` and `DocumentOrigin{filename, mimetype, binary_hash}` from `TranscribeOptions.filename` (basename; a name derived from the sniffed container when absent), the sniffed family, and the incremental FNV-1a content hash of the whole upload: the fold waits for the last uploaded byte even when the decoder was done sooner (a wav ends at its data chunk whatever follows), so the hash is never a placeholder |
 | VTT | not produced here; the sink renders it from segment timestamps |
 
 Every item carries `CollectorSource{collector: "asr", model: <whisper model
@@ -176,6 +229,9 @@ still in flight, skipping `ffprobe`, extracting `MediaInfo.audio_codec` from
 the container's leading header boxes (Ogg BOS, AMR magic, Matroska/WebM EBML
 `Tracks`, and ISO BMFF `moov/.../stsd`), and allocating zero memfds so
 `MediaInfo` and committed segments arrive before the client half-closes.
+That `MediaInfo` carries `probe_state: MEDIA_PROBE_STATE_NOT_PROBED`: the
+codec and the container are known from the header, the rate, the channels
+and whether there is video are not.
 
 **Seekable layouts and single-copy memfd.** Containers that require random
 access (trailing-`moov` MP4, AVI, ASF/WMA/WMV), extension-fallback inputs,
@@ -220,7 +276,9 @@ implement those transport protocols.
 
 A fixture wav with a known transcript (assert substring plus timestamp
 monotonicity). Silence produces an empty transcript and success. A
-truncated mp3 is `INVALID_ARGUMENT`. The video fixture asserts audio
+truncated mp3 is `INVALID_ARGUMENT`. A wav, a flac, a webm and an mp4 cut
+short, and a webm with a corrupt middle, still transcribe and carry the
+matching `decode_warnings`; the clean fixtures carry none. The video fixture asserts audio
 segments are present and the keyframe count matches the interval when
 enabled, zero when not. A missing backend makes the process exit at
 startup, not on the first RPC.

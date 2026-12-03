@@ -29,6 +29,7 @@ asrv1::TranscribeResponse media_info_event() {
     info->set_channels(1);
     info->set_has_video(true);
     info->set_video_codec("h264");
+    info->set_probe_state(asrv1::MEDIA_PROBE_STATE_PROBED);
     return event;
 }
 
@@ -193,13 +194,173 @@ void verify_fold() {
     require(meta.language().code_raw() == "en" && meta.language().created_by() == "asr",
             "raw code and producer kept alongside");
     require(document.source_meta().language() == "en", "document meta names the language too");
-    require(meta.custom_fields().at("asr.audio_codec").string_value() == "wav" &&
-                meta.custom_fields().at("asr.has_video").bool_value() &&
-                meta.custom_fields().at("asr.duration_ms").number_value() == 11000.0,
-            "media facts in body custom fields");
-    require(document.media().duration_ms() == 11000.0 && document.media().codec() == "wav",
-            "typed media meta carries the decoded duration and codec");
+    // Every media fact has a typed slot on Document.media (#40): none of
+    // them goes into the untyped custom_fields bag, under any key.
+    const docv1::MediaMeta& media = document.media();
+    require(media.codec() == "wav" && media.has_sample_rate_hz() &&
+                media.sample_rate_hz() == 16000 && media.has_channels() && media.channels() == 1,
+            "the audio stream's codec, rate and channels are typed media facts");
+    require(media.has_has_video() && media.has_video() && media.video_codec() == "h264",
+            "so are the video flag and the video codec");
+    require(media.has_declared_duration_ms() && media.declared_duration_ms() == 11000.0,
+            "the duration the container states has its own slot");
+    require(media.has_duration_ms() && media.duration_ms() == 11000.0,
+            "duration_ms is what the trailer says was decoded");
+    require(media.has_token_count() && media.token_count() == 20,
+            "the trailer's token count is typed too");
+    require(meta.custom_fields().empty(),
+            "no media fact is left in body custom fields, got " +
+                std::to_string(meta.custom_fields().size()) + " key(s)" +
+                (meta.custom_fields().empty() ? "" : ", first " +
+                                                         meta.custom_fields().begin()->first));
     require(document.media().speakers_size() == 0, "no speakers registered without diarization");
+}
+
+// Media that was never probed has no sample rate, channel count or video
+// flag to report. The fold must not write the zeros MediaInfo carries in
+// their place into the Document as if they were facts (#37): a stereo call
+// recording is not "0 channels", and a video is not "has_video: false".
+void verify_unprobed_media_facts_are_left_out() {
+    auto fold_of = [](asrv1::MediaProbeState state) {
+        asrv1::TranscribeResponse event;
+        asrv1::MediaInfo* info = event.mutable_media_info();
+        info->set_audio_codec("opus");
+        info->set_container(asrv1::CONTAINER_FAMILY_MATROSKA);
+        info->set_probe_state(state);
+        if (state == asrv1::MEDIA_PROBE_STATE_PROBED) {
+            info->set_sample_rate_hz(48000);
+            info->set_channels(2);
+        }
+        asr::doc::AsrDocumentFold fold("tiny.en", "1.2.3");
+        fold.set_source("call.webm", "video/webm", 0x1234ULL);
+        fold.consume(event);
+        fold.consume(segment_event(/*final=*/true, 0, 0, 5000, " hello", -0.25F));
+        fold.consume(complete_event());
+        return fold.take();
+    };
+
+    for (const asrv1::MediaProbeState unknown :
+         {asrv1::MEDIA_PROBE_STATE_NOT_PROBED, asrv1::MEDIA_PROBE_STATE_UNSPECIFIED}) {
+        const docv1::Document unprobed = fold_of(unknown);
+        const docv1::MediaMeta& media = unprobed.media();
+        require(!media.has_sample_rate_hz() && !media.has_channels() && !media.has_has_video() &&
+                    !media.has_video_codec(),
+                "stream facts are not written for media that was not probed");
+        require(media.codec() == "opus", "the sniffed codec is still a fact and still recorded");
+        require(!media.has_declared_duration_ms(),
+                "a container that stated no duration leaves the declared slot unset");
+        require(unprobed.body().meta().custom_fields().empty(),
+                "and nothing about the media is in body custom fields");
+    }
+
+    const docv1::Document probed = fold_of(asrv1::MEDIA_PROBE_STATE_PROBED);
+    const docv1::MediaMeta& media = probed.media();
+    require(media.sample_rate_hz() == 48000 && media.channels() == 2 && media.has_has_video() &&
+                !media.has_video(),
+            "probed media keeps its facts, a real false included");
+    require(!media.has_video_codec(), "audio-only media names no video codec");
+    require(probed.body().meta().custom_fields().empty(),
+            "probed media leaves nothing in body custom fields either");
+}
+
+// duration_ms is the decoded length and nothing else. The container's own
+// claim has declared_duration_ms, so a trailer that decoded nothing must
+// not leave the claim standing in the decoded slot. A token count of zero
+// beside transcript text is a count nobody took (a remote endpoint that
+// returned no token lists), and is left unset instead of written as 0.
+void verify_media_measurements_are_not_made_up() {
+    asrv1::TranscribeResponse trailer = complete_event();
+    trailer.mutable_complete()->set_duration_ms(0);
+    trailer.mutable_complete()->set_token_count(0);
+
+    asr::doc::AsrDocumentFold fold("tiny.en", "1.2.3");
+    fold.consume(media_info_event());
+    fold.consume(segment_event(/*final=*/true, 0, 0, 5000, " hello", -0.25F));
+    fold.consume(trailer);
+    const docv1::Document document = fold.take();
+    require(document.media().declared_duration_ms() == 11000.0,
+            "the declared duration is recorded as declared");
+    require(!document.media().has_duration_ms(),
+            "the declared duration does not stand in for a decoded one");
+    require(!document.media().has_token_count(),
+            "zero tokens beside transcript text is not a count");
+
+    asr::doc::AsrDocumentFold silent("tiny.en", "1.2.3");
+    silent.consume(media_info_event());
+    silent.consume(trailer);
+    const docv1::Document nothing_said = silent.take();
+    require(nothing_said.media().has_token_count() && nothing_said.media().token_count() == 0,
+            "a transcript with no text really has zero tokens");
+}
+
+// What TranscriptComplete.decode_warnings says about the media is also a
+// fact about the Document folded from it: a transcript with a hole in it
+// must not arrive downstream looking whole. Each warning becomes one typed
+// CollectorWarning attributed to this collector.
+void verify_decode_warnings_fold_into_document_warnings() {
+    asrv1::TranscribeResponse trailer = complete_event();
+    asrv1::DecodeWarning* errors = trailer.mutable_complete()->add_decode_warnings();
+    errors->set_code(asrv1::DECODE_WARNING_CODE_DECODER_ERRORS);
+    errors->set_error_count(3);
+    errors->set_message("[matroska,webm] Read error");
+    asrv1::DecodeWarning* cut = trailer.mutable_complete()->add_decode_warnings();
+    cut->set_code(asrv1::DECODE_WARNING_CODE_SHORTER_THAN_DECLARED);
+    cut->set_declared_duration_ms(22000);
+    cut->set_decoded_duration_ms(11000);
+    cut->set_message("decoded 11000 ms of audio where the media states 22000 ms");
+
+    asr::doc::AsrDocumentFold fold("tiny.en", "1.2.3");
+    fold.consume(media_info_event());
+    fold.consume(segment_event(/*final=*/true, 0, 0, 5000, " hello", -0.25F));
+    fold.consume(trailer);
+    const docv1::Document document = fold.take();
+    require(document.warnings_size() == 2,
+            "one Document warning per decode warning, got " +
+                std::to_string(document.warnings_size()));
+
+    const docv1::CollectorWarning& malformed = document.warnings(0);
+    require(malformed.code() == docv1::WARNING_CODE_SOURCE_STRUCTURE_MALFORMED,
+            "decoder errors are a source that breaks its own format");
+    require(malformed.has_count() && malformed.count() == 3,
+            "the entry stands for every error line the decoder printed");
+    require(malformed.message().find("[matroska,webm] Read error") != std::string::npos,
+            "the decoder's own first complaint stays in the words: " + malformed.message());
+    require(malformed.source().collector() == "asr" && malformed.source().model() == "tiny.en" &&
+                malformed.source().version() == "1.2.3",
+            "the warning names the collector that raised it");
+    require(!malformed.has_page_no() && !malformed.has_item_ref(),
+            "media has no page, and the warning is about no single item");
+
+    const docv1::CollectorWarning& incomplete = document.warnings(1);
+    require(incomplete.code() == docv1::WARNING_CODE_SOURCE_INPUT_INCOMPLETE,
+            "audio shorter than the media states is an incomplete source");
+    require(!incomplete.has_count(), "one finding, so no count");
+    require(incomplete.message() == cut->message(), "the service's own words are kept");
+    require(incomplete.has_duration_kept_ms() && incomplete.duration_kept_ms() == 11000 &&
+                incomplete.has_duration_total_ms() && incomplete.duration_total_ms() == 22000,
+            "the cut is typed: what was decoded and what the media states");
+    require(!malformed.has_duration_kept_ms() && !malformed.has_duration_total_ms(),
+            "decoder errors measure no cut, so they state no durations");
+    require(incomplete.source().collector() == "asr", "attributed to this collector as well");
+
+    // A code this build does not know still arrives, with its words and no
+    // typed meaning claimed for it.
+    asrv1::TranscribeResponse newer = complete_event();
+    asrv1::DecodeWarning* unknown = newer.mutable_complete()->add_decode_warnings();
+    unknown->set_code(static_cast<asrv1::DecodeWarningCode>(99));
+    unknown->set_message("something a later server learned to say");
+    asr::doc::AsrDocumentFold later("tiny.en", "1.2.3");
+    later.consume(newer);
+    const docv1::Document passed_on = later.take();
+    require(passed_on.warnings_size() == 1 &&
+                passed_on.warnings(0).code() == docv1::WARNING_CODE_UNSPECIFIED &&
+                passed_on.warnings(0).message() == "something a later server learned to say",
+            "an unknown decode warning keeps its words under WARNING_CODE_UNSPECIFIED");
+
+    asr::doc::AsrDocumentFold clean("tiny.en", "1.2.3");
+    clean.consume(media_info_event());
+    clean.consume(complete_event());
+    require(clean.take().warnings_size() == 0, "a clean decode folds to no warnings");
 }
 
 void verify_word_provenance() {
@@ -226,6 +387,7 @@ void verify_word_provenance() {
     const int32_t ends[] = {4, 9, 12, 15};
     const std::string words[] = {"Café", "über", "sí", "sí"};
     const double word_starts[] = {1000.0, 1500.0, 2200.0, 3000.0};
+    const float probabilities[] = {0.91F, 0.72F, 0.63F, 0.55F};
     for (int i = 0; i < 4; i++) {
         const docv1::ProvenanceItem& prov = base.prov(i + 1);
         require(prov.has_time() && prov.time().start_ms() == word_starts[i],
@@ -236,7 +398,29 @@ void verify_word_provenance() {
                 "word " + words[i] + " charspan in code points");
         require(code_point_slice(trimmed, prov.charspan()) == words[i],
                 "charspan slices back to " + words[i]);
+        require(prov.has_confidence() &&
+                    std::abs(prov.confidence() - static_cast<double>(probabilities[i])) < 1e-6,
+                "word " + words[i] + " carries the recognizer's probability for it");
     }
+    require(!base.prov(0).has_confidence(),
+            "the segment entry states no per-word confidence: its score is the item's");
+}
+
+// Word.probability is 0 when the engine gave none (a remote endpoint that
+// times its words without scoring them). That is no measurement, so the
+// Document states no confidence for the word rather than a zero.
+void verify_word_without_probability_states_no_confidence() {
+    asr::doc::AsrDocumentFold fold("tiny.en", "1.2.3");
+    asrv1::TranscribeResponse event =
+        segment_event(/*final=*/true, 0, 0, 2000, " one two", -0.2F);
+    add_word(event, " one", 0, 900, 0.0F);
+    add_word(event, " two", 900, 2000, 0.8F);
+    fold.consume(event);
+    const docv1::TextItemBase& base = fold.document().texts(0).text().base();
+    require(base.prov_size() == 3, "one segment entry plus one per word");
+    require(!base.prov(1).has_confidence(), "an unscored word has no confidence, not zero");
+    require(base.prov(2).has_confidence() && std::abs(base.prov(2).confidence() - 0.8) < 1e-6,
+            "a scored word beside it keeps its own");
 }
 
 void verify_word_provenance_can_be_turned_off() {
@@ -545,7 +729,11 @@ void verify_per_channel_arrival_permutation_determinism() {
 int main() {
     try {
         verify_fold();
+        verify_unprobed_media_facts_are_left_out();
+        verify_media_measurements_are_not_made_up();
+        verify_decode_warnings_fold_into_document_warnings();
         verify_word_provenance();
+        verify_word_without_probability_states_no_confidence();
         verify_word_provenance_can_be_turned_off();
         verify_speaker_registry();
         verify_language_slots();

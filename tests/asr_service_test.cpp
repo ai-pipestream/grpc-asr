@@ -49,6 +49,7 @@
 #include <google/protobuf/util/message_differencer.h>
 
 namespace asrv1 = ai::pipestream::asr::v1;
+namespace docv1 = ai::pipestream::document::v1;
 
 namespace {
 
@@ -517,6 +518,9 @@ void verify_wav(const std::shared_ptr<grpc::Channel>& channel, const std::string
     require(result.media_info.duration_ms() > 10000 && result.media_info.duration_ms() < 12000,
             "MediaInfo duration close to 11s");
     require(!result.media_info.has_video(), "wav has no video");
+    require(result.media_info.probe_state() == asrv1::MEDIA_PROBE_STATE_PROBED &&
+                result.media_info.sample_rate_hz() == 16000 && result.media_info.channels() == 1,
+            "a wav's header is read: its stream facts are probed facts");
     require(!result.partials.empty(), "partials streamed");
     require(!result.finals.empty(), "finals streamed");
     require(lower(final_text(result)).find("country") != std::string::npos,
@@ -537,7 +541,6 @@ void verify_wav(const std::shared_ptr<grpc::Channel>& channel, const std::string
 }
 
 void verify_document(const std::shared_ptr<grpc::Channel>& channel, const std::string& jfk) {
-    namespace docv1 = ai::pipestream::document::v1;
     asrv1::TranscribeOptions options = options_for("tiny.en");
     options.set_emit_document(true);
     options.set_word_timestamps(true);
@@ -635,6 +638,27 @@ void verify_document(const std::shared_ptr<grpc::Channel>& channel, const std::s
     require(document.source_meta().language() == "en", "and into the document meta");
     require(document.media().duration_ms() > 10000.0 && document.media().duration_ms() < 12000.0,
             "media meta carries the decoded duration");
+    // The media facts are typed (#40): the wav header was read, so its rate
+    // and channels are facts, and nothing about the media hides in the
+    // untyped custom_fields bag.
+    const docv1::MediaMeta& media = document.media();
+    require(media.codec() == result.media_info.audio_codec() && media.has_sample_rate_hz() &&
+                media.sample_rate_hz() == result.media_info.sample_rate_hz() &&
+                media.has_channels() && media.channels() == result.media_info.channels(),
+            "Document.media carries the codec, rate and channels MediaInfo reported");
+    require(media.has_has_video() && !media.has_video() && !media.has_video_codec(),
+            "a probed wav is typed as having no video");
+    require(media.has_declared_duration_ms() &&
+                media.declared_duration_ms() ==
+                    static_cast<double>(result.media_info.duration_ms()),
+            "the duration the header states is typed as declared");
+    require(media.has_token_count() && media.token_count() == result.complete.token_count() &&
+                media.token_count() > 0,
+            "the trailer's token count is typed");
+    require(document.body().meta().custom_fields().empty(),
+            "no asr.* key is left in body custom fields, got " +
+                std::to_string(document.body().meta().custom_fields().size()));
+    require(document.warnings_size() == 0, "a whole wav folds to a Document with no warnings");
 }
 
 void verify_streaming_during_upload(const std::shared_ptr<grpc::Channel>& channel,
@@ -818,6 +842,276 @@ void verify_queue_timeout(asr::Config config, asr::engine::ModelPool& pool,
             "the wait lasted about the queue timeout");
     holder.cancel();
     server->Shutdown();
+}
+
+// The model the suite loads is English-only. A request must not be able to
+// get a transcript out of it that claims another language or a translation
+// (see #36): what the model cannot do is INVALID_ARGUMENT before any media
+// is read, and a request that names no language is transcribed as English,
+// never "detected".
+void verify_english_only_model(const std::shared_ptr<grpc::Channel>& channel,
+                               const std::string& jfk) {
+    for (const char* unnamed : {"", "auto"}) {
+        asrv1::TranscribeOptions options = options_for("tiny.en");
+        options.set_language(unnamed);
+        StreamResult result = transcribe(channel, options, jfk);
+        require(result.status.ok(), std::string("language \"") + unnamed +
+                                        "\" transcribes: " + result.status.error_message());
+        require(result.complete.language() == "en",
+                "the trailer says English, got \"" + result.complete.language() + "\"");
+        require(result.complete.languages_size() == 1 && result.complete.languages(0) == "en",
+                "English is the only language seen");
+        require(!result.finals.empty(), "segments arrive");
+        for (const asrv1::Segment& segment : result.finals) {
+            require(segment.language() == "en",
+                    "every segment says English, got \"" + segment.language() + "\"");
+        }
+    }
+
+    asrv1::TranscribeOptions german = options_for("tiny.en");
+    german.set_language("de");
+    StreamResult result = transcribe(channel, german, jfk);
+    require(result.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT,
+            "German on an English-only model is INVALID_ARGUMENT, got " +
+                std::to_string(result.status.error_code()) + " " +
+                result.status.error_message());
+    require(result.status.error_message().contains("tiny.en") &&
+                result.status.error_message().contains("English-only"),
+            "the status names the model and why: " + result.status.error_message());
+    require(result.finals.empty() && !result.got_complete,
+            "nothing is transcribed for a request the model cannot serve");
+
+    asrv1::TranscribeOptions translate = options_for("tiny.en");
+    translate.set_task(asrv1::TASK_TRANSLATE);
+    result = transcribe(channel, translate, jfk);
+    require(result.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT,
+            "translation on an English-only model is INVALID_ARGUMENT, got " +
+                std::to_string(result.status.error_code()) + " " +
+                result.status.error_message());
+
+    asrv1::TranscribeOptions unknown = options_for("tiny.en");
+    unknown.set_language("xx");
+    result = transcribe(channel, unknown, jfk);
+    require(result.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+                result.status.error_message().contains("xx"),
+            "a language whisper does not know is INVALID_ARGUMENT: " +
+                result.status.error_message());
+}
+
+// #41 F10: a wav decodes to the end of its data chunk, and the upload can
+// still be going then (a trailing LIST chunk, a slow client). The Document
+// was folded at that moment with a binary hash of 0, which reads as a hash.
+// The fold now waits for the last byte, and the hash covers all of them.
+void verify_document_hash_waits_for_upload(const std::shared_ptr<grpc::Channel>& channel,
+                                           const std::string& jfk) {
+    std::string tail = "LIST";
+    const uint32_t tail_bytes = 4096;
+    for (int shift = 0; shift < 32; shift += 8) {
+        tail.push_back(static_cast<char>((tail_bytes >> shift) & 0xFF));
+    }
+    tail.append(tail_bytes, 'x');
+    const std::string wav = jfk + tail;
+
+    asrv1::TranscribeOptions options = options_for("tiny.en");
+    options.set_emit_document(true);
+    StreamResult whole = transcribe(channel, options, wav);
+    require(whole.status.ok() && whole.documents == 1,
+            "a wav with a trailing chunk transcribes: " + whole.status.error_message());
+    require(whole.document.origin().binary_hash() == content_hash(wav),
+            "the Document hash covers the trailing chunk too");
+
+    // Now the trailing chunk is held back until the audio is done.
+    StreamResult result;
+    auto stub = asrv1::AsrService::NewStub(channel);
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(60));
+    auto stream = stub->Transcribe(&context);
+    asrv1::TranscribeRequest request;
+    *request.mutable_options() = options;
+    stream->Write(request);
+    for (size_t offset = 0; offset < jfk.size(); offset += kChunk) {
+        request.Clear();
+        request.mutable_chunk()->set_data(jfk.substr(offset, std::min(kChunk, jfk.size() - offset)));
+        require(stream->Write(request), "the audio part uploads");
+    }
+    size_t events_seen = 0;
+    asrv1::TranscribeResponse response;
+    while (result.finals.size() < whole.finals.size() && stream->Read(&response)) {
+        consume_event(result, response, /*upload_done=*/false, events_seen++);
+    }
+    require(result.finals.size() == whole.finals.size(), "every final arrives before the tail");
+    require(result.documents == 0, "no Document before the audio is done");
+    // Nothing is left to decode. A server that does not wait for the rest
+    // of the upload folds what it has within this pause.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    request.Clear();
+    request.mutable_chunk()->set_data(tail);
+    stream->Write(request);
+    stream->WritesDone();
+    while (stream->Read(&response)) {
+        consume_event(result, response, /*upload_done=*/true, events_seen++);
+    }
+    result.status = stream->Finish();
+    require(result.status.ok(), "the held-back upload completes: " + result.status.error_message());
+    require(result.documents == 1 && result.got_complete, "one Document, then the trailer");
+    require(result.document.origin().binary_hash() == content_hash(wav),
+            "the Document hash covers every uploaded byte, got " +
+                std::to_string(result.document.origin().binary_hash()));
+}
+
+// The trailer's warning with this code, null when there is none. Fails when
+// a code appears twice: per-channel runs decode the same media once per
+// channel and must not repeat themselves.
+const asrv1::DecodeWarning* warning_of(const StreamResult& result, asrv1::DecodeWarningCode code,
+                                       const std::string& label) {
+    const asrv1::DecodeWarning* found = nullptr;
+    for (const asrv1::DecodeWarning& warning : result.complete.decode_warnings()) {
+        require(warning.code() != asrv1::DECODE_WARNING_CODE_UNSPECIFIED,
+                label + ": every decode warning carries a code");
+        if (warning.code() == code) {
+            require(found == nullptr, label + ": one decode warning per code");
+            found = &warning;
+        }
+    }
+    return found;
+}
+
+// #38: media cut short or corrupt in the middle used to come back as a
+// shorter transcript with OK and nothing else. The readable part is still
+// transcribed, and the trailer now says what was lost, in typed fields.
+void verify_decode_warnings(const std::shared_ptr<grpc::Channel>& channel, const std::string& jfk,
+                            const char* jfk_path) {
+    const auto shorter = asrv1::DECODE_WARNING_CODE_SHORTER_THAN_DECLARED;
+    const auto errors = asrv1::DECODE_WARNING_CODE_DECODER_ERRORS;
+    auto require_shorter = [&](const StreamResult& result, const std::string& label,
+                               uint64_t declared_low, uint64_t declared_high) {
+        require(result.status.ok(), label + " still transcribes: " + result.status.error_message());
+        require(result.got_complete, label + " ends with a trailer");
+        const asrv1::DecodeWarning* warning = warning_of(result, shorter, label);
+        require(warning != nullptr, label + " reports SHORTER_THAN_DECLARED");
+        require(warning->declared_duration_ms() > declared_low &&
+                    warning->declared_duration_ms() < declared_high,
+                label + " states what the media declared, got " +
+                    std::to_string(warning->declared_duration_ms()));
+        require(warning->decoded_duration_ms() == result.complete.duration_ms(),
+                label + " states what was decoded, got " +
+                    std::to_string(warning->decoded_duration_ms()) + " against a trailer of " +
+                    std::to_string(result.complete.duration_ms()));
+        require(warning->decoded_duration_ms() + 1000 < warning->declared_duration_ms(),
+                label + " decoded materially less than declared");
+        require(!warning->message().empty(), label + " explains itself");
+        require(warning->error_count() == 0, label + " counts no decoder errors in this warning");
+    };
+
+    {
+        // The clean fixture: nothing to report.
+        StreamResult result = transcribe(channel, options_for("tiny.en"), jfk);
+        require(result.status.ok() && result.complete.decode_warnings_size() == 0,
+                "a clean wav reports no decode warnings, got " +
+                    std::to_string(result.complete.decode_warnings_size()));
+    }
+    {
+        // The 11 s wav with its second half missing. The header still says
+        // 11 s; whether the upload finished before the decoder opened used
+        // to decide whether anyone could tell.
+        asrv1::TranscribeOptions options = options_for("tiny.en");
+        options.set_emit_document(true);
+        StreamResult result = transcribe(channel, options, jfk.substr(0, jfk.size() / 2));
+        require_shorter(result, "a cut wav", 10000, 12000);
+        require(warning_of(result, errors, "a cut wav") == nullptr,
+                "a cut wav has no decoder errors to report");
+        require(!result.finals.empty(), "the readable half of a cut wav is transcribed");
+        // The Document folded from a cut file says so itself: a consumer
+        // that only keeps the Document must not take it for the whole talk.
+        require(result.documents == 1 && result.document.warnings_size() == 1,
+                "the cut wav's Document carries one warning, got " +
+                    std::to_string(result.document.warnings_size()));
+        const docv1::CollectorWarning& incomplete = result.document.warnings(0);
+        require(incomplete.code() == docv1::WARNING_CODE_SOURCE_INPUT_INCOMPLETE &&
+                    incomplete.source().collector() == "asr" && !incomplete.message().empty(),
+                "typed as an incomplete source, from the asr collector");
+        require(result.document.media().declared_duration_ms() >
+                    result.document.media().duration_ms() + 1000.0,
+                "and its typed durations show the gap: declared against decoded");
+        require(incomplete.has_duration_kept_ms() && incomplete.has_duration_total_ms() &&
+                    incomplete.duration_total_ms() > incomplete.duration_kept_ms() + 1000,
+                "the warning itself states the cut: kept against total, in milliseconds");
+    }
+    {
+        // Per channel: both channels read the same cut file, one warning.
+        const std::string stereo = make_stereo_jfk_both_wav(jfk);
+        asrv1::TranscribeOptions options = options_for("tiny.en");
+        options.set_channel_mode(asrv1::CHANNEL_MODE_PER_CHANNEL);
+        StreamResult result = transcribe(channel, options, stereo.substr(0, stereo.size() / 2));
+        require_shorter(result, "a cut stereo wav per channel", 10000, 12000);
+    }
+    if (jfk_path == nullptr) {
+        return;
+    }
+    const std::string source = jfk_path;
+    {
+        // flac states its length in its first block and decodes in process.
+        const std::string flac = generate_media("-i " + source + " -c:a flac", ".flac");
+        StreamResult clean = transcribe(channel, options_for("tiny.en"), flac);
+        require(clean.status.ok() && clean.complete.decode_warnings_size() == 0,
+                "a clean flac reports no decode warnings: " + clean.status.error_message());
+        StreamResult result =
+            transcribe(channel, options_for("tiny.en"), flac.substr(0, flac.size() / 2));
+        require_shorter(result, "a cut flac", 10000, 12000);
+    }
+    const std::string webm = generate_media("-i " + source + " -c:a libopus", ".webm");
+    {
+        // Through the live pipe: ffmpeg says the file ended early and exits 0.
+        asrv1::TranscribeOptions options = options_for("tiny.en");
+        options.set_emit_document(true);
+        StreamResult result = transcribe(channel, options, webm.substr(0, webm.size() * 6 / 10));
+        require(result.status.ok(),
+                "a cut webm still transcribes: " + result.status.error_message());
+        const asrv1::DecodeWarning* warning = warning_of(result, errors, "a cut webm");
+        require(warning != nullptr, "a cut webm reports DECODER_ERRORS");
+        require(warning->error_count() >= 1, "a cut webm counts ffmpeg's error lines");
+        require(!warning->message().empty() &&
+                    warning->message().find(" @ 0x") == std::string::npos,
+                "a cut webm carries ffmpeg's first error line: " + warning->message());
+        require(warning->declared_duration_ms() == 0 && warning->decoded_duration_ms() == 0,
+                "DECODER_ERRORS carries no durations");
+        require(!result.finals.empty(), "the readable part of a cut webm is transcribed");
+        require(result.documents == 1 && result.document.warnings_size() == 1,
+                "the cut webm's Document carries one warning, got " +
+                    std::to_string(result.document.warnings_size()));
+        const docv1::CollectorWarning& malformed = result.document.warnings(0);
+        require(malformed.code() == docv1::WARNING_CODE_SOURCE_STRUCTURE_MALFORMED &&
+                    malformed.count() == warning->error_count() &&
+                    malformed.source().collector() == "asr",
+                "typed as a malformed source, counting the same error lines as the trailer");
+    }
+    {
+        // Garbage over a fifth of the file, mid-stream.
+        std::string corrupt = webm;
+        for (size_t i = corrupt.size() / 2; i < corrupt.size() / 2 + corrupt.size() / 5; ++i) {
+            corrupt[i] = static_cast<char>(0xA5 ^ (i * 31));
+        }
+        StreamResult result = transcribe(channel, options_for("tiny.en"), corrupt);
+        require(result.status.ok(),
+                "a webm with a corrupt middle still transcribes: " + result.status.error_message());
+        const asrv1::DecodeWarning* warning = warning_of(result, errors, "a corrupt webm");
+        require(warning != nullptr && warning->error_count() >= 1,
+                "a webm with a corrupt middle reports DECODER_ERRORS");
+    }
+    {
+        // A fast-start mp4 with its tail cut, probed (the per-channel path):
+        // ffmpeg complains and the audio stream's stated 11 s is not met, so
+        // both warnings are there, once each though two channels decoded.
+        const std::string mp4 = generate_media(
+            "-i " + source + " -ac 2 -c:a aac -movflags +faststart", ".mp4");
+        asrv1::TranscribeOptions options = options_for("tiny.en");
+        options.set_channel_mode(asrv1::CHANNEL_MODE_PER_CHANNEL);
+        StreamResult result = transcribe(channel, options, mp4.substr(0, mp4.size() * 6 / 10));
+        require_shorter(result, "a cut mp4", 10000, 12000);
+        const asrv1::DecodeWarning* warning = warning_of(result, errors, "a cut mp4");
+        require(warning != nullptr && warning->error_count() >= 1,
+                "a cut mp4 reports DECODER_ERRORS too");
+    }
 }
 
 void verify_error_matrix(const std::shared_ptr<grpc::Channel>& channel, asr::Config base_config,
@@ -1458,12 +1752,24 @@ void verify_pipe_streaming_and_mp4_layouts(const std::shared_ptr<grpc::Channel>&
         require(res.status.ok(),
                 std::string(c.label) + " live pipe stream completed OK: " +
                     res.status.error_message());
+        require(res.complete.decode_warnings_size() == 0,
+                std::string(c.label) + " is whole and reports no decode warnings");
         require(res.media_info.audio_codec() == c.expected_codec,
                 std::string(c.label) + " MediaInfo.audio_codec expected " + c.expected_codec +
                     ", got '" + res.media_info.audio_codec() + "'");
         require(res.document.media().codec() == c.expected_codec,
                 std::string(c.label) + " Document.media.codec expected " + c.expected_codec +
                     ", got '" + res.document.media().codec() + "'");
+        // The live path never probes, and says so instead of reporting 0 Hz,
+        // 0 channels and no video as facts (#37).
+        require(res.media_info.probe_state() == asrv1::MEDIA_PROBE_STATE_NOT_PROBED,
+                std::string(c.label) + " MediaInfo says the media was not probed");
+        require(!res.document.media().has_sample_rate_hz() &&
+                    !res.document.media().has_channels() &&
+                    !res.document.media().has_has_video(),
+                std::string(c.label) + " Document carries no made-up stream facts");
+        require(res.document.body().meta().custom_fields().empty(),
+                std::string(c.label) + " Document keeps no media fact in custom fields");
         require(lower(final_text(res)).find("country") != std::string::npos,
                 std::string(c.label) + " transcript contains 'country'");
     }
@@ -1480,8 +1786,35 @@ void verify_pipe_streaming_and_mp4_layouts(const std::shared_ptr<grpc::Channel>&
     StreamResult trailing_res = transcribe(channel, options_for("tiny.en"), trailing_mp4);
     require(trailing_res.status.ok(),
             "trailing-moov mp4 transcribes OK: " + trailing_res.status.error_message());
+    require(trailing_res.complete.decode_warnings_size() == 0,
+            "a whole probed mp4 decodes what its audio track states: no decode warnings");
     require(trailing_res.media_info.audio_codec() == "aac",
             "trailing-moov mp4 MediaInfo.audio_codec matches fast-start ('aac')");
+    require(trailing_res.media_info.probe_state() == asrv1::MEDIA_PROBE_STATE_PROBED &&
+                trailing_res.media_info.sample_rate_hz() > 0 &&
+                trailing_res.media_info.channels() > 0,
+            "the same audio through ffprobe is probed and reports its real rate and channels");
+
+    // A video sent without keyframes takes the live path too. It must not
+    // be reported as having no video: it was simply never looked at.
+    const std::string video_webm = generate_media(
+        "-f lavfi -i testsrc2=duration=11:size=160x120:rate=5 -i " + jfk_path +
+            " -shortest -c:v mpeg4 -c:a aac",
+        ".mkv");
+    require(asr::media::sniff_stream_layout(
+                asr::media::MediaFamily::kMkv,
+                reinterpret_cast<const uint8_t*>(video_webm.data()), video_webm.size(),
+                /*stream_complete=*/true) == asr::media::StreamLayout::kPipeable,
+            "the mkv video fixture is pipeable");
+    asrv1::TranscribeOptions video_opts = options_for("tiny.en");
+    video_opts.set_emit_document(true);
+    StreamResult video_res = transcribe(channel, video_opts, video_webm);
+    require(video_res.status.ok(), "mkv video without keyframes transcribes OK: " +
+                                       video_res.status.error_message());
+    require(video_res.media_info.probe_state() == asrv1::MEDIA_PROBE_STATE_NOT_PROBED,
+            "a video on the live path is marked not probed, not as having no video");
+    require(!video_res.document.media().has_has_video(),
+            "and its Document does not say has_video: false");
     require(lower(final_text(trailing_res)).find("country") != std::string::npos,
             "trailing-moov mp4 transcript contains 'country'");
 }
@@ -1525,6 +1858,13 @@ void verify_new_container_families(const std::shared_ptr<grpc::Channel>& channel
                 std::string(c.label) + " transcribes OK: " + res.status.error_message());
         require(res.media_info.container() == c.expected_container,
                 std::string(c.label) + " reports expected MediaInfo.container");
+        // Whole files of every family: a duration ffprobe measured or
+        // estimated must never be held against the decode (#38).
+        require(res.complete.decode_warnings_size() == 0,
+                std::string(c.label) + " is whole and reports no decode warnings, got: " +
+                    (res.complete.decode_warnings_size() == 0
+                         ? std::string()
+                         : res.complete.decode_warnings(0).message()));
         require(lower(final_text(res)).find("country") != std::string::npos,
                 std::string(c.label) + " transcript contains 'country', got: " +
                     final_text(res));
@@ -1595,7 +1935,27 @@ void verify_service_info(const std::shared_ptr<grpc::Channel>& channel, const as
     require(stub->GetServiceInfo(&context, request, &info).ok(), "GetServiceInfo OK");
     require(!info.version().empty(), "version reported");
     require(!info.whisper_version().empty(), "whisper version reported");
-    require(info.backend() == config.backend, "backend reported");
+    require(info.backend() == "cpu", "backend reported");
+    require(info.has_backend_enum() && info.backend_enum() == asrv1::COMPUTE_BACKEND_CPU,
+            "backend_enum reported for cpu");
+    {
+        asrv1::GetServiceInfoResponse cuda_info;
+        asr::populate_service_info_backend("cuda", &cuda_info);
+        require(cuda_info.backend() == "cuda" && cuda_info.has_backend_enum() &&
+                    cuda_info.backend_enum() == asrv1::COMPUTE_BACKEND_CUDA,
+                "cuda maps to COMPUTE_BACKEND_CUDA");
+
+        asrv1::GetServiceInfoResponse ov_info;
+        asr::populate_service_info_backend("openvino", &ov_info);
+        require(ov_info.backend() == "openvino" && ov_info.has_backend_enum() &&
+                    ov_info.backend_enum() == asrv1::COMPUTE_BACKEND_OPENVINO,
+                "openvino maps to COMPUTE_BACKEND_OPENVINO");
+
+        asrv1::GetServiceInfoResponse unknown_info;
+        asr::populate_service_info_backend("vulkan", &unknown_info);
+        require(unknown_info.backend() == "vulkan" && !unknown_info.has_backend_enum(),
+                "unknown compute backend leaves backend_enum unset and preserves raw");
+    }
     require(info.models_size() == 1 && info.models(0) == "tiny.en", "models reported");
     require(info.max_media_bytes() > 0 && info.max_duration_ms() > 0, "caps reported");
     require(info.ui().title() == "ASR" && info.ui().path() == "/ui/asr" &&
@@ -1635,6 +1995,10 @@ void verify_prometheus_metrics(uint16_t metrics_port, const std::string& backend
     expect_ge("grpc_asr_windows_total", 1.0);
     expect_ge("grpc_asr_audio_seconds_total{model=\"tiny.en\"}", 1.0);
     expect_ge("grpc_asr_warmup_seconds", 0.0);
+    // The cut wav and the cut stereo wav of verify_decode_warnings; the
+    // ffmpeg cases only run where ffmpeg is installed.
+    expect_ge("grpc_asr_decode_warnings_total{code=\"shorter_than_declared\"}", 2.0);
+    expect_ge("grpc_asr_decode_warnings_total{code=\"decoder_errors\"}", 0.0);
 }
 
 std::string run_server_until_listening(const std::string& binary, const std::string& models_dir,
@@ -1819,6 +2183,7 @@ int main() {
         }
         verify_streaming_during_upload(channel, jfk);
         verify_document(channel, jfk);
+        verify_document_hash_waits_for_upload(channel, jfk);
         verify_silence(channel);
         verify_per_channel_stereo(channel, config, jfk);
         verify_window_stall_and_clamping(config, pool, jfk);
@@ -1835,6 +2200,8 @@ int main() {
             verify_queue_timeout(config, pool, channel, hiss, jfk, metrics.port());
         }
         verify_error_matrix(channel, config, pool);
+        verify_english_only_model(channel, jfk);
+        verify_decode_warnings(channel, jfk, have_ffmpeg() ? sample : nullptr);
         verify_byte_cap(config, pool);
         verify_service_info(channel, config);
         if (have_ffmpeg()) {

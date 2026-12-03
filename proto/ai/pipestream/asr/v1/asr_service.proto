@@ -54,12 +54,17 @@ message TranscribeOptions {
   // INVALID_ARGUMENT rather than triggering a download.
   string model = 1;
 
-  // ISO 639-1 hint for the spoken language, e.g. "en". Empty means
-  // autodetect.
+  // The spoken language: a code or a name whisper knows ("en", "German"),
+  // in any case. Empty or "auto" means detect it. A language whisper does
+  // not know fails with INVALID_ARGUMENT. An English-only model (tiny.en,
+  // base.en, ...) has no language tokens, so it never detects: empty means
+  // English, and any other language fails with INVALID_ARGUMENT instead
+  // of returning an English transcript labelled as that language.
   string language = 2;
 
   // Whether to transcribe in the source language or translate to
-  // English.
+  // English. TASK_TRANSLATE on an English-only model fails with
+  // INVALID_ARGUMENT: such a model cannot translate.
   Task task = 3;
 
   // When true, FinalSegment events carry per-word timings.
@@ -140,6 +145,15 @@ message TranscribeOptions {
   // or enum names) resolve onto `task`; a conflict with `task` or an unknown
   // non-empty value fails with INVALID_ARGUMENT.
   optional string task_raw = 20;
+
+  // Keep the input media reference on the transcript track when supported
+  // (Docling AsrPipelineOptions.keep_media). Unset or false does not keep
+  // media; streamed inputs hold no local file path so true is accepted as
+  // a no-op on stream inputs, matching Docling.
+  optional bool keep_media = 21;
+
+  // mlx-audio inline options (docling InlineAsrMlxAudioOptions). UNIMPLEMENTED here.
+  optional InlineAsrMlxAudioOptions mlx_audio = 22;
 }
 
 // Decoder settings for the local whisper.cpp engine.
@@ -273,6 +287,44 @@ enum AsrModelType {
   ASR_MODEL_TYPE_WHISPER_LARGE_TRANSFORMERS = 28;
   // Whisper turbo transformers selection.
   ASR_MODEL_TYPE_WHISPER_TURBO_TRANSFORMERS = 29;
+  // Whisper tiny mlx-whisper selection.
+  ASR_MODEL_TYPE_WHISPER_TINY_MLX_WHISPER = 30;
+  // Whisper small mlx-whisper selection.
+  ASR_MODEL_TYPE_WHISPER_SMALL_MLX_WHISPER = 31;
+  // Whisper medium mlx-whisper selection.
+  ASR_MODEL_TYPE_WHISPER_MEDIUM_MLX_WHISPER = 32;
+  // Whisper base mlx-whisper selection.
+  ASR_MODEL_TYPE_WHISPER_BASE_MLX_WHISPER = 33;
+  // Whisper large mlx-whisper selection.
+  ASR_MODEL_TYPE_WHISPER_LARGE_MLX_WHISPER = 34;
+  // Whisper turbo mlx-whisper selection.
+  ASR_MODEL_TYPE_WHISPER_TURBO_MLX_WHISPER = 35;
+  // Whisper tiny mlx-audio selection.
+  ASR_MODEL_TYPE_WHISPER_TINY_MLX_AUDIO = 36;
+  // Granite speech 4.1 2b plus mlx-audio selection.
+  ASR_MODEL_TYPE_GRANITE_SPEECH_4_1_2B_PLUS_MLX_AUDIO = 37;
+  // Granite speech 5.0 2b mlx-audio selection.
+  ASR_MODEL_TYPE_GRANITE_SPEECH_5_0_2B_MLX_AUDIO = 38;
+  // Granite speech 5.0 470m turboctc mlx-audio selection.
+  ASR_MODEL_TYPE_GRANITE_SPEECH_5_0_470M_TURBOCTC_MLX_AUDIO = 39;
+  // Nemotron 3.5 asr streaming mlx-audio selection.
+  ASR_MODEL_TYPE_NEMOTRON_3_5_ASR_STREAMING_MLX_AUDIO = 40;
+  // Nemotron speech streaming en 0.6b mlx-audio selection.
+  ASR_MODEL_TYPE_NEMOTRON_SPEECH_STREAMING_EN_0_6B_MLX_AUDIO = 41;
+  // Parakeet ctc 1.1b mlx-audio selection.
+  ASR_MODEL_TYPE_PARAKEET_CTC_1_1B_MLX_AUDIO = 42;
+  // Granite speech 4.1 2b plus transformers selection.
+  ASR_MODEL_TYPE_GRANITE_SPEECH_4_1_2B_PLUS_TRANSFORMERS = 43;
+  // Granite speech 5.0 2b transformers selection.
+  ASR_MODEL_TYPE_GRANITE_SPEECH_5_0_2B_TRANSFORMERS = 44;
+  // Granite speech 5.0 470m turboctc transformers selection.
+  ASR_MODEL_TYPE_GRANITE_SPEECH_5_0_470M_TURBOCTC_TRANSFORMERS = 45;
+  // Nemotron 3.5 asr streaming transformers selection.
+  ASR_MODEL_TYPE_NEMOTRON_3_5_ASR_STREAMING_TRANSFORMERS = 46;
+  // Nemotron speech streaming en 0.6b transformers selection.
+  ASR_MODEL_TYPE_NEMOTRON_SPEECH_STREAMING_EN_0_6B_TRANSFORMERS = 47;
+  // Parakeet ctc 1.1b transformers selection.
+  ASR_MODEL_TYPE_PARAKEET_CTC_1_1B_TRANSFORMERS = 48;
 }
 
 // Engine arm for ASR (docling AsrEngineConfig / inline vs API).
@@ -289,6 +341,8 @@ enum AsrEngineKind {
   ASR_ENGINE_KIND_NATIVE_WHISPER = 4;   // not served: UNIMPLEMENTED
   // Remote selection.
   ASR_ENGINE_KIND_REMOTE = 5;           // requires RemoteTranscriptionOptions
+  // MLX Audio selection (Apple Silicon, no torch); not served: UNIMPLEMENTED.
+  ASR_ENGINE_KIND_MLX_AUDIO = 6;
 }
 
 // Options for a Transformers ASR backend; unavailable in this collector.
@@ -323,6 +377,33 @@ message InlineAsrMlxWhisperOptions {
 message InlineAsrNativeWhisperOptions {
   // Whether later windows are conditioned on previous text.
   optional bool condition_on_previous_text = 1;
+}
+
+// Options for the mlx-audio ASR backend; unavailable in this collector.
+message InlineAsrMlxAudioOptions {
+  // Source language of the audio as an ISO 639-1 code; unset lets the
+  // model detect the language or use its default.
+  optional string language = 1;
+  // Token limit for each window, used only by the Transformers fallback;
+  // docling's default is 1024.
+  optional int32 max_new_tokens = 2;
+  // Text that guides the model: the initial prompt for whisper and the
+  // instruction for granite.
+  optional string prompt = 3;
+  // Hugging Face revision of the checkpoint; docling's default is "main".
+  optional string revision = 4;
+  // Accelerator device names the backend supports, as docling names them.
+  repeated string supported_devices = 5;
+  // Requested transcription or translation task.
+  optional Task task = 6;
+  // Original task name when the enum has no matching value.
+  optional string task_raw = 7;
+  // Whether a Transformers fallback is configured for when mlx-audio
+  // cannot run.
+  optional bool transformers_fallback = 8;
+  // Allow an unpinned Granite checkpoint, whose tokenizer mlx-audio loads
+  // with remote code enabled.
+  optional bool trust_remote_code = 9;
 }
 
 // Options for a remote, OpenAI-compatible transcription service: the
@@ -432,16 +513,44 @@ message MediaInfo {
   // "aac", "mp3".
   string audio_codec = 2;
   // Source sample rate in hertz, before resampling to the model rate.
+  // Meaningful only when probe_state is MEDIA_PROBE_STATE_PROBED.
   uint32 sample_rate_hz = 3;
-  // Number of audio channels in the source.
+  // Number of audio channels in the source. Meaningful only when
+  // probe_state is MEDIA_PROBE_STATE_PROBED.
   uint32 channels = 4;
-  // True when the container also has a video stream.
+  // True when the container also has a video stream. Meaningful only when
+  // probe_state is MEDIA_PROBE_STATE_PROBED: false on unprobed media does
+  // not mean there is no video.
   bool has_video = 5;
   // Video codec name when has_video is true, empty otherwise.
   string video_codec = 6;
   // Container family the server sniffed from the first bytes (or matched
   // from the filename extension fallback).
   ContainerFamily container = 7;
+  // Whether sample_rate_hz, channels, has_video and video_codec were read
+  // from the media. Read this before those four: when it is
+  // MEDIA_PROBE_STATE_NOT_PROBED they hold their zero values and say
+  // nothing about the media (a stereo recording still shows 0 channels, a
+  // video still shows has_video false).
+  MediaProbeState probe_state = 8;
+}
+
+// Whether a MediaInfo's stream facts were read from the media.
+enum MediaProbeState {
+  // Not set: a server older than this field, which filled the stream facts
+  // with zeros when it had not probed. Never emitted by this server.
+  MEDIA_PROBE_STATE_UNSPECIFIED = 0;
+  // The media was probed (the audio header was decoded, or ffprobe read
+  // the container): sample_rate_hz, channels, has_video and video_codec
+  // are what the media declares.
+  MEDIA_PROBE_STATE_PROBED = 1;
+  // The media was not probed: it is being transcribed as it streams in
+  // (ogg, mkv/webm, fast-start mp4, amr, mpeg-ps/ts and aac without
+  // keyframes or per-channel mode), or it went to a remote endpoint.
+  // sample_rate_hz, channels, has_video and video_codec are unknown and
+  // left at their zero values; audio_codec and container come from the
+  // first bytes and are still valid.
+  MEDIA_PROBE_STATE_NOT_PROBED = 2;
 }
 
 // Media container family recognized by the server.
@@ -559,10 +668,65 @@ message TranscriptComplete {
   // Every distinct language seen across the final segments, in first
   // appearance order; `language` stays the first one.
   repeated string languages = 8;
+  // What the decoder met that did not stop the transcript but means it
+  // may not cover the whole recording: errors the decoder skipped over,
+  // or less audio than the media says it holds. Empty when the media
+  // decoded cleanly from end to end. At most one entry per code. A
+  // stream cut at a clean frame boundary in a container that states no
+  // length of its own (ogg, mpeg-ts, mpeg-ps, mp3) leaves no trace and
+  // is not reported.
+  repeated DecodeWarning decode_warnings = 9;
+}
+
+// Why a transcript that ended with OK may be missing part of the
+// recording.
+enum DecodeWarningCode {
+  // Unset. Never sent.
+  DECODE_WARNING_CODE_UNSPECIFIED = 0;
+  // The decoder reported errors in the media and carried on: typically
+  // corrupt packets it skipped, or a file that ended inside a frame. The
+  // audio around each error may be missing from the transcript.
+  DECODE_WARNING_CODE_DECODER_ERRORS = 1;
+  // The media states how much audio it holds and less than that was
+  // decoded: the usual sign of a file cut short. Checked for wav, flac
+  // and mp4/mov, whose headers state the length; other containers have
+  // theirs measured from the bytes present and cannot show it.
+  DECODE_WARNING_CODE_SHORTER_THAN_DECLARED = 2;
+}
+
+// One reason the transcript may be incomplete.
+message DecodeWarning {
+  // What kind of loss this is.
+  DecodeWarningCode code = 1;
+  // Detail for a person reading logs. For DECODER_ERRORS the first error
+  // line the decoder printed. Not for parsing: the code and the numbers
+  // below carry the facts.
+  string message = 2;
+  // DECODER_ERRORS: how many error lines the decoder printed. Zero for
+  // other codes.
+  uint32 error_count = 3;
+  // SHORTER_THAN_DECLARED: the audio length the media states, in
+  // milliseconds. Zero for other codes.
+  uint64 declared_duration_ms = 4;
+  // SHORTER_THAN_DECLARED: the audio length that was decoded and
+  // transcribed, in milliseconds. Zero for other codes.
+  uint64 decoded_duration_ms = 5;
 }
 
 // Request for GetServiceInfo. Empty by design.
 message GetServiceInfoRequest {}
+
+// Compute backend compiled into the ASR server process.
+enum ComputeBackend {
+  // Backend unspecified or not in the closed set; see `backend` for raw spelling.
+  COMPUTE_BACKEND_UNSPECIFIED = 0;
+  // CPU inference backend.
+  COMPUTE_BACKEND_CPU = 1;
+  // NVIDIA CUDA GPU inference backend.
+  COMPUTE_BACKEND_CUDA = 2;
+  // Intel OpenVINO inference backend.
+  COMPUTE_BACKEND_OPENVINO = 3;
+}
 
 // Build and capability facts for this server process.
 message GetServiceInfoResponse {
@@ -571,7 +735,8 @@ message GetServiceInfoResponse {
   // whisper.cpp revision compiled into the binary.
   string whisper_version = 2;
   // Active compute backend: "cuda", "openvino", or "cpu". The backend
-  // is fixed at startup and never silently substituted.
+  // is fixed at startup and never silently substituted. Raw companion; prefer
+  // `backend_enum` when set.
   string backend = 3;
   // Model identifiers this process loaded at startup, e.g. "tiny.en".
   repeated string models = 4;
@@ -595,6 +760,9 @@ message GetServiceInfoResponse {
   // True when GRPC_ASR_REMOTE_ALLOWED_HOSTS is non-empty so
   // TranscribeOptions.remote requests are enabled on this server.
   bool remote_enabled = 14;
+  // Typed active compute backend when known; unset when unknown (`backend`
+  // holds the raw spelling).
+  optional ComputeBackend backend_enum = 15;
 }
 
 // Frontend advertisement. Same shape in every ai-pipestream grpc service:

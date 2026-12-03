@@ -88,7 +88,7 @@ GRPC_ASR_TEST_MODEL=/absolute/read-only/models/ggml-tiny.en.bin \
 GRPC_ASR_TEST_SAMPLE=/absolute/fixtures/jfk.wav \
 GRPC_ASR_SERVER_BINARY="$PWD/build-metal/grpc-asr-server" \
 GRPC_ASR_TEST_REQUIRE_MODELS=1 \
-GRPC_ASR_TEST_BACKEND=metal GRPC_ASR_TRACE_PLACEMENT=1 \
+GRPC_ASR_TEST_BACKEND=metal \
   nice -n 10 ./build-metal/asr-service-test
 ```
 

@@ -1,10 +1,13 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
+#include <string_view>
 
 #include "ai/pipestream/asr/v1/asr_service.grpc.pb.h"
 #include "config.h"
 #include "engine/model_pool.h"
+#include "service/service_info_backend.h"
 
 namespace asr {
 

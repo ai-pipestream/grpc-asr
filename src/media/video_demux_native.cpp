@@ -460,13 +460,17 @@ size_t VideoDemux::read_audio(float* out, size_t size) {
     const size_t count = std::min(size, a.pending.size() - a.offset);
     std::copy_n(a.pending.data() + a.offset, count, out); a.offset += count; return count;
 }
-void VideoDemux::close_audio() {
+// The native decoder throws on the first packet or frame it cannot decode
+// instead of skipping it, so a decode that reaches here finished clean and
+// the report has no error lines.
+AudioDecodeReport VideoDemux::close_audio() {
     if (impl_->worker.joinable()) {
         // Like the subprocess backend, close is used after PCM EOF.
         impl_->worker.request_stop(); impl_->ready.notify_all(); impl_->worker.join();
         if (impl_->error) std::rethrow_exception(impl_->error);
     }
     impl_->audio.reset();
+    return {};
 }
 void VideoDemux::cancel_audio() {
     impl_->worker.request_stop(); impl_->ready.notify_all();

@@ -51,10 +51,17 @@ APIs share loaded weights and concurrency limits. The media-to-worker call uses
 an in-process gRPC channel by default; `GRPC_ASR_WORKER_TARGET=host:port`
 selects a separately deployed worker using the same typed contract. `GRPC_ASR_STREAM_MODEL`
 selects a loaded model for the window worker (defaults to the first loaded model).
-`GRPC_ASR_STREAM_BACKEND=parakeet` instead selects the native CPU Parakeet
+`GRPC_ASR_STREAM_BACKEND=parakeet` instead selects the native Parakeet
 adapter, with weights at `GRPC_ASR_PARAKEET_MODEL_PATH`; the existing collector
 API continues to serve its configured Whisper models. Parakeet supports
-transcription, not translation or language hints.
+transcription, not translation or language hints. It runs where the Whisper
+pool runs: on the CPU under `GRPC_ASR_BACKEND=cpu`, and on the same CUDA
+device under `cuda`, where startup runs one second of silence through it and
+fails unless every compute node of its encoder, predictor and joint graphs
+ran on the device (`grpc-asr placement: <id> (Parakeet) full graph on
+CUDA<n> (...)`). Under `openvino` it stops startup: Parakeet has not been
+qualified on ggml's OpenVINO backend. The Silero VAD runs on the CPU in every image,
+one model state per stream, and its placement line says so.
 
 Speech requests select fixed windows or speech-aware boundaries. Mount Silero
 weights and set `GRPC_ASR_VAD_MODEL_PATH` for speech-aware chunking. Maximum
@@ -96,7 +103,11 @@ the first request message carries `TranscribeOptions` (`model`, `language`,
 (including `ContainerFamily`), then `PartialSegment` and `FinalSegment`
 events (finals replace partials by index), optional `Keyframe` PNGs, and a
 `TranscriptComplete` trailer with counts, effective `window_seconds`,
-per-channel segment counts, and distinct detected `languages`.
+per-channel segment counts, distinct detected `languages`, and
+`decode_warnings`: media cut short or corrupt in the middle is transcribed
+as far as it reads and the trailer says, in typed fields, that the decoder
+skipped errors (`DECODER_ERRORS`, with a count) or that less audio came
+out than the media states (`SHORTER_THAN_DECLARED`, with both lengths).
 
 - **Local decoding options (`TranscribeOptions.decoding`):** `initial_prompt`
   (<= 1024 UTF-8 bytes), `SamplingStrategy` (`GREEDY` or `BEAM_SEARCH`),
@@ -159,15 +170,28 @@ transcript.
 - Each text item sets `TextItemBase.meta.language` from `Segment.language`.
   Document-level `body.meta.language` and `Document.source_meta.language` are
   populated when at most one language is present and left unset on
-  multi-language transcripts. The decoded duration and codec land in
-  `Document.media`; the filename, sniffed mimetype, and incremental FNV-1a
-  content hash in `Document.name` and `Document.origin`.
+  multi-language transcripts. The filename, sniffed mimetype, and
+  incremental FNV-1a content hash land in `Document.name` and
+  `Document.origin`.
+- Every media fact is a typed field of `Document.media`, set only when it
+  is known: `codec`, `sample_rate_hz`, `channels`, `has_video`,
+  `video_codec`, `declared_duration_ms` (what the container states),
+  `duration_ms` (what was decoded) and `token_count`. Nothing about the
+  media is written to `body.meta.custom_fields`, and unprobed media leaves
+  the stream facts unset instead of zero.
+- The trailer's `decode_warnings` are also `Document.warnings`, from
+  collector `asr`: decoder errors as
+  `WARNING_CODE_SOURCE_STRUCTURE_MALFORMED` with a `count`, audio shorter
+  than the media states as `WARNING_CODE_SOURCE_INPUT_INCOMPLETE` with
+  `duration_kept_ms` and `duration_total_ms`. A Document folded from cut
+  or damaged media says so itself.
 - Keyframes become picture items whose `ImageRef.uri` is
   `keyframe:<timestamp_ms>`, a pointer back at the typed event rather than
   embedded PNG bytes, so the Document stays one bounded message; the frame's
   true instant is its own zero-length time span.
 
-The typed event stream remains the lossless wire: per-word probabilities,
+A word's probability is its provenance entry's `confidence`, unset when
+the engine gave none. The typed event stream remains the lossless wire:
 segment indexes, suppressed hallucinations, and the trailer's counts stay
 there. The document schema is vendored verbatim from gRParse
 (`proto/ai/pipestream/document/v1/document.proto`); do not edit it here.
@@ -233,8 +257,10 @@ a test failure instead of a skip; CI does, after fetching the model at a
 pinned revision and checking its sha256.
 
 Backend variants: `-DGRPC_ASR_CUDA=ON` (GGML CUDA) and
-`-DGRPC_ASR_OPENVINO=ON` (whisper OpenVINO encoder; needs the OpenVINO SDK
-at build time and ships as `Dockerfile.openvino`).
+`-DGRPC_ASR_OPENVINO=ON` (ggml's OpenVINO backend for the whole Whisper
+graph, plus the whisper OpenVINO encoder; needs OpenVINO 2026 or newer, its
+TBB, and the OpenCL headers and ICD loader at build time, and ships as
+`Dockerfile.openvino`).
 
 ## Run
 
@@ -251,13 +277,14 @@ picks a subset, unset discovers all.
 |---|---|---|
 | `GRPC_ASR_LISTEN_ADDRESS` | `0.0.0.0:50055` | listen address |
 | `GRPC_ASR_BACKEND` | `cuda` | `cuda` \| `openvino` \| `cpu`; never silently substituted |
-| `GRPC_ASR_CUDA_DEVICE` | `0` | CUDA device index |
-| `GRPC_ASR_OPENVINO_DEVICE` | `GPU` | OpenVINO device for the whisper encoder, e.g. `GPU.1` on a multi-GPU host; the OpenVINO image ships only the GPU plugin, and an unavailable device stops the boot |
-| `GRPC_ASR_OPENVINO_CACHE_DIR` | `/tmp/grpc-asr-openvino-cache` | OpenVINO compiled-kernel cache directory; mount a persistent volume here to skip first-boot shader compilation across container restarts |
+| `GRPC_ASR_CUDA_DEVICE` | `0` | CUDA device index for the `cuda` backend; startup fails when CUDA has no such device (no `--gpus all`, a driver that did not start, an index past the last card), when a Whisper state does not open it, or when the warmup pass puts any Whisper compute node elsewhere |
+| `GRPC_ASR_OPENVINO_MODE` | `full` | how the `openvino` backend runs Whisper: `full` puts the whole graph (conv, encoder, cross-attention and decoder) on the device and fails startup unless a warmup pass shows every compute node there; `encoder` runs only the encoder on the device from a converted IR and decodes on CPU. Never switched for you; see [Whisper on an Intel GPU](#whisper-on-an-intel-gpu) |
+| `GRPC_ASR_OPENVINO_DEVICE` | `GPU` | OpenVINO device for the `openvino` backend, e.g. `GPU.1` on a multi-GPU host (OpenVINO names a lone GPU `GPU` and several `GPU.0`, `GPU.1`, ...); the OpenVINO image ships only the GPU plugin, a device OpenVINO cannot open stops the boot, and device lists (`AUTO:`, `HETERO:`, `MULTI:`, `BATCH:`) are refused because OpenVINO could move work to CPU through them |
+| `GRPC_ASR_OPENVINO_CACHE_DIR` | `/tmp/grpc-asr-openvino-cache` | OpenVINO compiled-kernel cache directory; mount a persistent volume here to skip first-boot shader compilation across container restarts. In `full` mode the cached graphs include their weights: size the volume at twice the model files |
 | `GRPC_ASR_MODELS_DIR` | `/models` | read-only weight mount |
 | `GRPC_ASR_MODELS` | discover | comma list of model names to load |
 | `GRPC_ASR_CONCURRENCY` | `2` | whisper states per model (concurrent transcriptions) |
-| `GRPC_ASR_WARMUP` | `1` | run a 1 s digital-silence inference pass on every pooled whisper state before listening (`0` disables); warmup failures exit non-zero at startup |
+| `GRPC_ASR_WARMUP` | `1` | run a 1 s digital-silence inference pass on every pooled whisper state before listening (`0` disables); warmup failures exit non-zero at startup. `0` is refused with `GRPC_ASR_BACKEND=cuda` and with `GRPC_ASR_OPENVINO_MODE=full`, whose placement checks run on this pass |
 | `GRPC_ASR_QUEUE_TIMEOUT_SECONDS` | `1800` | how long a stream waits for a free whisper state before `RESOURCE_EXHAUSTED`; `0` waits as long as the client does |
 | `GRPC_ASR_MAX_MEDIA_BYTES` | `268435456` | upload cap, overrun is `RESOURCE_EXHAUSTED` |
 | `GRPC_ASR_MAX_DURATION_SECONDS` | `14400` | media duration cap, overrun is `RESOURCE_EXHAUSTED` |
@@ -282,6 +309,11 @@ HTTP/1.1 listener serving Prometheus text exposition at `GET /metrics`:
 - **Pool & queue:** `grpc_asr_states_total{model}`, `grpc_asr_states_busy{model}`,
   `grpc_asr_queue_depth{model}`, `grpc_asr_queue_depth_max{model}`,
   `grpc_asr_queue_wait_seconds{model}` (histogram), `grpc_asr_warmup_seconds`.
+- **Placement:** `grpc_asr_whisper_off_device_nodes_total`, the Whisper
+  compute nodes that ran outside the selected device after startup
+  (`GRPC_ASR_BACKEND=cuda` and `GRPC_ASR_OPENVINO_MODE=full`). Startup fails
+  on any; this counts what a later request shape might still move. Alert on
+  anything above 0.
 - **Active streams & resident media bytes:** `grpc_asr_streams_active`,
   `grpc_asr_upload_bytes_resident`, `grpc_asr_memfd_bytes_resident`.
 - **Latency, throughput & windowing:** `grpc_asr_first_segment_seconds{model,path}`
@@ -293,6 +325,14 @@ HTTP/1.1 listener serving Prometheus text exposition at `GET /metrics`:
   `invalid_media`, `unknown_container`, `tool_error`, `internal`),
   `grpc_asr_tool_runs_total{tool,outcome}` (`tool="ffmpeg"|"ffprobe"`,
   `outcome="ok"|"rejected"|"exec_failed"|"inactivity_killed"|"cancelled"`),
+  `grpc_asr_decode_warnings_total{code}` (`decoder_errors`,
+  `shorter_than_declared`: transcripts that ended OK with that warning),
+  `grpc_asr_streaming_unexpected_failures_total{handler}` (`pull`,
+  `ingest_processing`, `ingest_finalization`, `subscribe`, `speech_worker`: a
+  streaming handler answered `INTERNAL` with its fixed message because of an
+  exception it did not expect; the cause is one stderr line starting
+  `grpc-asr streaming:` with the handler and the stream id. Alert on any
+  increase),
   `grpc_asr_audio_seconds_total{model}`, `grpc_asr_keyframes_total`,
   `process_resident_memory_bytes`, `process_cpu_seconds_total`.
 
@@ -312,15 +352,12 @@ docker run --rm --read-only --tmpfs /tmp --gpus all \
 The hot path is diskless: media lives in memory and memfds, so run the
 container `--read-only`.
 
-The OpenVINO image carries OpenVINO 2025.4.1 (Intel APT repo, ubuntu24
-distribution, on an ubuntu:26.04 base), the Intel GPU plugin, and the NEO
+The OpenVINO image carries OpenVINO 2026.4.1 (Intel's release archive,
+sha256-pinned, on an ubuntu:26.04 base), the Intel GPU plugin, and the NEO
 compute runtime (`intel-opencl-icd` 26.05 from Ubuntu's 26.04 archive,
-Battlemage-capable); it defaults to `GRPC_ASR_BACKEND=openvino`. The
-whisper OpenVINO encoder targets an Intel GPU (`GRPC_ASR_OPENVINO_DEVICE`,
-default `GPU`), so the container needs the render device, and the models
-mount needs the converted encoder IR
-(`ggml-<name>-encoder-openvino.xml` / `.bin`, produced by whisper.cpp's
-`convert-whisper-to-openvino` tooling) next to the ggml weights:
+Battlemage-capable); it defaults to `GRPC_ASR_BACKEND=openvino`. Whisper runs
+on an Intel GPU (`GRPC_ASR_OPENVINO_DEVICE`, default `GPU`), so the container
+needs the render device:
 
 ```bash
 docker run --rm --read-only --tmpfs /tmp --device /dev/dri \
@@ -335,8 +372,106 @@ mount is read-only; mount a dedicated persistent volume at that directory (or on
 CUDA, mount `CUDA_CACHE_PATH` with `CUDA_CACHE_DISABLE=0`) to persist compiled
 device kernels across restarts, while startup warmup (`GRPC_ASR_WARMUP=1`)
 pre-populates per-state scratch buffers and kernels before the gRPC port opens.
-Without `/dev/dri` or without the converted encoder files the server refuses
-to boot: OpenVINO encoder init fails loud at startup, never on the first RPC.
+Without `/dev/dri` the server refuses to boot: it asks OpenVINO for the
+device first and stops with the list of what OpenVINO does see, never on
+the first RPC and never on another device.
+
+### Whisper on an Intel GPU
+
+`GRPC_ASR_OPENVINO_MODE` picks one of two placements. The startup log states
+the one in force, with the card's own name, and one line per model:
+
+```
+grpc-asr openvino: mode full (GRPC_ASR_OPENVINO_MODE), device GPU (Intel(R) Arc(TM) ... Graphics (dGPU))
+grpc-asr placement: large-v3 full graph on OpenVINO GPU (Intel(R) Arc(TM) ... Graphics (dGPU)); compute nodes on the device: conv 6/6, encoder .../..., cross .../..., decoder .../...
+```
+
+| Mode | On the device | On CPU | Needs in the models mount |
+|---|---|---|---|
+| `full` (default) | conv, encoder, cross-attention, decoder | mel spectrogram, token sampling, Silero VAD | `ggml-<name>.bin` only |
+| `encoder` | encoder | everything else, the decoder included | `ggml-<name>.bin` plus `ggml-<name>-encoder-openvino.xml` / `.bin` from whisper.cpp's `convert-whisper-to-openvino` tooling |
+
+`full` runs the plain ggml weights through ggml's OpenVINO backend, which
+translates each Whisper graph to an OpenVINO model and compiles it for the
+device. It is strict about where the work lands:
+
+- The device must exist. The server asks OpenVINO what it can open before
+  it loads anything; a missing render node is a startup failure that lists
+  the devices OpenVINO sees.
+- Every state must hold the device. whisper.cpp carries on with CPU when a
+  GPU backend fails to start; that is a startup failure here.
+- Every compute node must run on it. ggml's scheduler hands an op the
+  device cannot run to the CPU backend without a word. The warmup pass
+  records the scheduler's real choice for each node of all four graphs, and
+  any node elsewhere stops startup with the graph, the op and the backend
+  that took it (`decoder: 4 x MUL_MAT on CPU`). After startup the same
+  check keeps counting into `grpc_asr_whisper_off_device_nodes_total`.
+
+Model format for `full`: the weights must be a type the backend runs. The
+unquantized `f16` files (`ggml-large-v3.bin`, `ggml-base.en.bin`, ...) and
+`q8_0`, `q5_0`, `q5_1`, `q4_0`, `q4_1`, `q4_k`, `q5_k` and `q6_k`
+quantizations are accepted. `q5_0` is the quantization most published
+whisper.cpp files use (`ggml-large-v3-turbo-q5_0.bin`); upstream ggml's
+OpenVINO backend has no path for it, and this build adds one
+(`cmake/PatchGgmlOpenvino.cmake`, written up for upstream in
+`docs/upstream/ggml-openvino-q5_0.md`): the 5-bit values run on the device
+as 8-bit weights with one scale per 32, the layout `q8_0` already uses.
+Any other type (`q2_k`, `q3_k`) is refused by name at startup; requantize
+from the f16 file with whisper.cpp's `quantize` tool
+(`quantize ggml-x.bin ggml-x-q5_0.bin q5_0`) or serve the f16 file. `f16`,
+`q8_0`, `q5_0`, `q5_1` and `q4_0` are the ones this repository has run end
+to end.
+
+`full` uses whisper.cpp's flash-attention graphs, the only form the backend
+translates completely. The Whisper models of the pool are what moves to the
+device. The Parakeet streaming backend cannot run under `openvino` (startup
+stops), and the Silero VAD runs on the CPU. Graphs compile on first use, so the first boot of a
+model is slow; `GRPC_ASR_OPENVINO_CACHE_DIR` on a volume keeps the compiled
+graphs. In `full` mode a cached graph is stored with its weights (OpenVINO's
+`OPTIMIZE_SPEED` cache), so the directory grows to about the size of the
+model files, more once beam search or a temperature fallback has compiled a
+second decoder graph: give it a volume with twice the models' size, and do
+not leave it on a `tmpfs` for a large model, where it is held in RAM. The
+weightless cache upstream ggml asks for is not used: on the Arc B70 a boot
+from it decoded differently from the boot that wrote it and could crash in
+the GPU plugin (`docs/upstream/ggml-openvino-cache-mode.md`).
+
+The pinned ggml is built with three edits to its OpenVINO backend
+(`cmake/PatchGgmlOpenvino.cmake`), each kept as a patch with a write-up for
+the backend's maintainers under `docs/upstream/`: `q5_0` weights, a compiled
+decoder graph that was reused after whisper.cpp replaced its self-attention
+cache with a larger one (a greedy decode that fell back to a higher
+temperature failed with "failed to decode"), and the cache mode above.
+
+The OpenVINO in the image is Intel's own release build (runtime and GPU
+plugin from the release archive), not a copy bundled inside another
+package: bundled copies can carry a reduced GPU plugin.
+
+`scripts/test/gpu-placement-test.sh <image> <models-dir>` is the receipt on a
+host with the card: it fails (never skips) without a render node, requires
+startup to fail with no `/dev/dri`, with a device list and with warmup off,
+then boots twice over one cache volume that starts empty (a compiling boot,
+then one that loads what it left) and requires the whole-graph placement line
+for every model, the same line from both boots,
+a zero off-device counter, and compute-engine cycles on the card; it also
+prints the GPU memory the server holds after warmup. `openvino-full-test`
+runs the same full-graph case in process on any OpenVINO device named by
+`GRPC_ASR_TEST_OPENVINO_DEVICE` (the image builds use `CPU`), for the f16
+file and for a `q5_0` quantization it writes, with two boots of a two-model
+pool in child processes and a decode that is made to fall back;
+`openvino-q5-0-test` compares `q5_0` weights read back from the device with
+ggml's CPU dequantizer.
+
+The CUDA image has the same receipt, `scripts/test/gpu-placement-cuda-test.sh
+<image> <models-dir>`, for a host with an NVIDIA GPU: it fails (never skips)
+without one, requires startup to fail with no GPU in the container, with
+`GRPC_ASR_CUDA_DEVICE` one past the last card and with warmup off, then
+requires the whole-graph placement line on `CUDA<n>` for every model, a zero
+off-device counter, and GPU memory held by the server process. With
+`GRPC_ASR_PARAKEET_MODEL` naming a Parakeet file it then boots with Parakeet
+as the streaming model and requires its encoder, predictor and joint graphs
+whole on the device and more GPU memory than Whisper alone. On a CUDA
+host with the driver, `placement-test` covers the same cases in process.
 
 Published tags: the CPU image (`:latest-cpu` and versioned `-cpu` tags) is a
 multi-arch manifest list, linux/amd64 plus linux/arm64 (each leg builds and

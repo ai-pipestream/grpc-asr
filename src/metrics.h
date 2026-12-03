@@ -59,6 +59,28 @@ constexpr std::array<std::string_view, static_cast<size_t>(ToolOutcome::kCount)>
         "ok", "rejected", "exec_failed", "inactivity_killed", "cancelled",
 };
 
+// Code label for grpc_asr_decode_warnings_total{code}: a transcript that
+// ended OK with a DecodeWarning of that code on its trailer.
+enum class DecodeWarningKind : size_t {
+    kDecoderErrors = 0,
+    kShorterThanDeclared,
+    kCount,
+};
+
+constexpr std::array<std::string_view, static_cast<size_t>(DecodeWarningKind::kCount)>
+    kDecodeWarningKindLabels = {
+        "decoder_errors",
+        "shorter_than_declared",
+};
+
+// Handler label for grpc_asr_streaming_unexpected_failures_total{handler}:
+// a streaming handler answered INTERNAL with a fixed message because of an
+// exception it did not expect. In the order of media::FailureSite, which
+// streaming_runtime.cpp checks at compile time.
+inline constexpr std::array<std::string_view, 5> kStreamingFailureHandlerLabels = {
+    "pull", "ingest_processing", "ingest_finalization", "subscribe", "speech_worker",
+};
+
 // Ingest path label for grpc_asr_first_segment_seconds{model,path}.
 enum class FirstSegmentPath : size_t {
     kLive = 0,
@@ -107,6 +129,10 @@ void metrics_inc_queue_depth(std::string_view model);
 void metrics_dec_queue_depth(std::string_view model);
 void metrics_observe_queue_wait(std::string_view model, uint64_t duration_ns);
 void metrics_record_warmup_ms(uint64_t warmup_ms);
+// Whisper compute nodes the scheduler ran outside the selected OpenVINO
+// device after startup (full mode). Anything above 0 is CPU work nobody
+// asked for.
+void metrics_add_off_device_nodes(uint64_t count);
 
 // Stream, resident-memory, latency, RTF, and child-process hooks.
 void metrics_inc_streams_active();
@@ -119,6 +145,8 @@ void metrics_observe_realtime_factor(std::string_view model, std::string_view ba
                                      double audio_seconds_per_wall_second);
 void metrics_record_stream_end(const StreamMetrics& stream);
 void metrics_record_tool_run(ToolKind tool, ToolOutcome outcome);
+void metrics_record_decode_warning(DecodeWarningKind kind);
+void metrics_record_streaming_failure(size_t handler_index);
 
 // Snapshot and Prometheus text exposition renderer.
 MetricsSummary metrics_summary();

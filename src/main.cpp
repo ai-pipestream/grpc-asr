@@ -52,8 +52,7 @@ void install_shutdown_pipe() {
 // whisper logs to stderr by default; keep model-load noise but drop the
 // per-inference chatter.
 void quiet_whisper_log(ggml_log_level level, const char* text, void* /*user_data*/) {
-    if (level >= GGML_LOG_LEVEL_WARN ||
-        (std::getenv("GRPC_ASR_TRACE_PLACEMENT") && std::string_view(text).starts_with("grpc-asr placement "))) {
+    if (level >= GGML_LOG_LEVEL_WARN) {
         std::print(stderr, "{}", text);
     }
 }

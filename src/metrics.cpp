@@ -102,12 +102,16 @@ struct GlobalTelemetry {
     std::atomic<uint64_t> window_redecodes_total{0};
     std::atomic<uint64_t> keyframes_total{0};
     std::atomic<uint64_t> warmup_ms{0};
+    std::atomic<uint64_t> off_device_nodes{0};
     std::atomic<uint32_t> last_window_seconds{0};
 
     std::array<std::atomic<uint64_t>, static_cast<size_t>(StreamEndResult::kCount)> stream_ends{};
     std::array<std::array<std::atomic<uint64_t>, static_cast<size_t>(ToolOutcome::kCount)>,
                static_cast<size_t>(ToolKind::kCount)>
         tool_runs{};
+    std::array<std::atomic<uint64_t>, static_cast<size_t>(DecodeWarningKind::kCount)>
+        decode_warnings{};
+    std::array<std::atomic<uint64_t>, kStreamingFailureHandlerLabels.size()> streaming_failures{};
 };
 
 GlobalTelemetry& telemetry() {
@@ -308,6 +312,10 @@ void metrics_record_warmup_ms(uint64_t warmup_ms) {
     telemetry().warmup_ms.store(warmup_ms, std::memory_order_relaxed);
 }
 
+void metrics_add_off_device_nodes(uint64_t count) {
+    telemetry().off_device_nodes.fetch_add(count, std::memory_order_relaxed);
+}
+
 void metrics_inc_streams_active() {
     telemetry().streams_active.fetch_add(1, std::memory_order_relaxed);
 }
@@ -370,6 +378,21 @@ void metrics_record_tool_run(ToolKind tool, ToolOutcome outcome) {
     const auto out_idx = static_cast<size_t>(outcome);
     if (tool_idx < t.tool_runs.size() && out_idx < t.tool_runs[tool_idx].size()) {
         t.tool_runs[tool_idx][out_idx].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void metrics_record_decode_warning(DecodeWarningKind kind) {
+    GlobalTelemetry& t = telemetry();
+    const auto idx = static_cast<size_t>(kind);
+    if (idx < t.decode_warnings.size()) {
+        t.decode_warnings[idx].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void metrics_record_streaming_failure(size_t handler_index) {
+    GlobalTelemetry& t = telemetry();
+    if (handler_index < t.streaming_failures.size()) {
+        t.streaming_failures[handler_index].fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -509,6 +532,23 @@ std::string render_prometheus_metrics() {
         }
     }
 
+    out << "# HELP grpc_asr_decode_warnings_total Transcripts that ended OK with a decode "
+           "warning on the trailer, by code.\n"
+           "# TYPE grpc_asr_decode_warnings_total counter\n";
+    for (size_t kind = 0; kind < kDecodeWarningKindLabels.size(); ++kind) {
+        out << "grpc_asr_decode_warnings_total{code=\"" << kDecodeWarningKindLabels[kind]
+            << "\"} " << t.decode_warnings[kind].load(std::memory_order_relaxed) << '\n';
+    }
+
+    out << "# HELP grpc_asr_streaming_unexpected_failures_total Streaming handlers that answered "
+           "INTERNAL because of an exception they did not expect; the cause is on stderr.\n"
+           "# TYPE grpc_asr_streaming_unexpected_failures_total counter\n";
+    for (size_t handler = 0; handler < kStreamingFailureHandlerLabels.size(); ++handler) {
+        out << "grpc_asr_streaming_unexpected_failures_total{handler=\""
+            << kStreamingFailureHandlerLabels[handler] << "\"} "
+            << t.streaming_failures[handler].load(std::memory_order_relaxed) << '\n';
+    }
+
     out << "# HELP grpc_asr_audio_seconds_total Transcribed audio duration in seconds by model.\n"
            "# TYPE grpc_asr_audio_seconds_total counter\n";
     for (const auto& [name, slot] : models_copy) {
@@ -526,6 +566,12 @@ std::string render_prometheus_metrics() {
            "# TYPE grpc_asr_warmup_seconds gauge\n"
         << "grpc_asr_warmup_seconds "
         << (static_cast<double>(t.warmup_ms.load(std::memory_order_relaxed)) / 1000.0) << '\n';
+
+    out << "# HELP grpc_asr_whisper_off_device_nodes_total Whisper compute nodes run outside the "
+           "selected OpenVINO device after startup; 0 unless ggml moved work to CPU.\n"
+           "# TYPE grpc_asr_whisper_off_device_nodes_total counter\n"
+        << "grpc_asr_whisper_off_device_nodes_total "
+        << t.off_device_nodes.load(std::memory_order_relaxed) << '\n';
 
     out << "# HELP grpc_asr_window_seconds_last Effective PCM window seconds used by the last stream.\n"
            "# TYPE grpc_asr_window_seconds_last gauge\n"

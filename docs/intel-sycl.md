@@ -14,11 +14,12 @@ separate qualification concern: GPU selection alone does not establish full
 offload.
 
 Set `ONEAPI_DEVICE_SELECTOR=level_zero:gpu` when qualifying the Intel device.
-`GRPC_ASR_TRACE_PLACEMENT=1` records actual scheduler assignments after each
-successful graph computation for conv, encoder, cross, and decoder. It
-excludes view operations; host preprocessing and sampling are outside those
-graph counts. It does not use per-tensor readback callbacks. An assignment
-count is execution-placement evidence, not a broad model accuracy claim.
+With `GRPC_ASR_BACKEND=sycl` the server records where the scheduler ran each
+compute node of the conv, encoder, cross and decoder graphs during warmup and
+refuses to start when any of them ran off the selected SYCL device. View
+operations are not counted; host preprocessing and sampling are outside those
+graphs. The `grpc-asr placement:` startup line gives the per-stage counts. It
+is execution-placement evidence, not a model accuracy claim.
 
 The loopback RPC test accepts `GRPC_ASR_TEST_BACKEND=sycl` (default remains
 CPU). Supply the existing `GRPC_ASR_TEST_MODEL`, `GRPC_ASR_TEST_SAMPLE`, and
@@ -53,7 +54,7 @@ These results are historical only and cannot qualify the current service.
 Artifact hashes and raw timings are retained under
 `docs/receipts/historical-intel-native-*`. Current-pin rerun is required.
 
-Both logs passed `scripts/check-placement.sh`. GPU execution counts were
+Both logs passed the scheduler placement check. GPU execution counts were
 conv 8, encoder 97, cross 24, decoder 144; CPU/other counts zero. Explicit
 CPU had the same stage counts on CPU and zero GPU/other. These are scheduler
 execution assignments, not model-loading claims.
@@ -85,11 +86,11 @@ build-sycl/config-test
 export GRPC_ASR_TEST_MODEL=/models/ggml-tiny.en.bin
 export GRPC_ASR_TEST_SAMPLE="$PWD/build-sycl/_deps/whisper-src/samples/jfk.wav"
 export GRPC_ASR_SERVER_BINARY="$PWD/build-sycl/grpc-asr-server"
-export GRPC_ASR_TRACE_PLACEMENT=1 ONEAPI_DEVICE_SELECTOR=level_zero:gpu
+export ONEAPI_DEVICE_SELECTOR=level_zero:gpu
 GRPC_ASR_TEST_BACKEND=sycl build-sycl/asr-service-test >sycl-rpc.stdout 2>sycl-rpc.stderr
-scripts/check-placement.sh sycl sycl-rpc.stderr
+grep "grpc-asr placement:" sycl-rpc.stdout
 GRPC_ASR_TEST_BACKEND=cpu build-sycl/asr-service-test >cpu-rpc.stdout 2>cpu-rpc.stderr
-scripts/check-placement.sh cpu cpu-rpc.stderr
+grep "grpc-asr placement:" cpu-rpc.stdout
 ```
 
 This test includes actual loopback gRPC, repeated content/timestamps,

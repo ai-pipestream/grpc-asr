@@ -3,9 +3,12 @@
 // name; whisper.cpp-servable presets resolve to a model id.
 
 #include "engine/docling_asr_options.h"
+#include "service/service_info_backend.h"
 
 #include <print>
 #include <string>
+
+#include <google/protobuf/descriptor.h>
 
 #include "fixture.h"
 
@@ -172,6 +175,130 @@ void verify_task_and_task_raw() {
   expect_invalid(options, "TranscribeOptions.task_raw", "unknown task_raw");
 }
 
+void verify_keep_media_option() {
+  const auto* field = asrv1::TranscribeOptions::descriptor()->FindFieldByNumber(21);
+  require(field != nullptr && field->name() == "keep_media",
+          "TranscribeOptions.keep_media sits at tag 21");
+
+  asrv1::TranscribeOptions unset;
+  unset.set_model("tiny.en");
+  require(!unset.has_keep_media() && !unset.keep_media(), "keep_media defaults unset");
+  expect_ok(unset, "unset keep_media accepted");
+
+  for (const bool flag : {true, false}) {
+    asrv1::TranscribeOptions options;
+    options.set_model("tiny.en");
+    options.set_keep_media(flag);
+    std::string bytes;
+    require(options.SerializeToString(&bytes), "TranscribeOptions serializes");
+    asrv1::TranscribeOptions decoded;
+    require(decoded.ParseFromString(bytes), "TranscribeOptions parses");
+    require(decoded.has_keep_media() && decoded.keep_media() == flag,
+            "keep_media presence and value round-trip over protobuf");
+    expect_ok(decoded, flag ? "keep_media=true accepted" : "keep_media=false accepted");
+  }
+}
+
+void verify_mlx_audio_options() {
+  const auto* mlx_audio_field = asrv1::TranscribeOptions::descriptor()->FindFieldByNumber(22);
+  require(mlx_audio_field != nullptr && mlx_audio_field->name() == "mlx_audio",
+          "TranscribeOptions.mlx_audio sits at tag 22");
+
+  asrv1::TranscribeOptions engine_only;
+  engine_only.set_engine(asrv1::ASR_ENGINE_KIND_MLX_AUDIO);
+  expect_unimplemented(engine_only, "MLX_AUDIO", "mlx_audio engine arm");
+
+  asrv1::TranscribeOptions inline_opts;
+  inline_opts.set_engine(asrv1::ASR_ENGINE_KIND_MLX_AUDIO);
+  auto* cfg = inline_opts.mutable_mlx_audio();
+  cfg->set_language("fr");
+  cfg->set_max_new_tokens(2048);
+  cfg->set_prompt("Initial prompt");
+  cfg->set_revision("abcdef123456");
+  cfg->add_supported_devices("mps");
+  cfg->add_supported_devices("cpu");
+  cfg->set_task(asrv1::TASK_TRANSLATE);
+  cfg->set_task_raw("translate");
+  cfg->set_transformers_fallback(false);
+  cfg->set_trust_remote_code(true);
+
+  std::string bytes;
+  require(inline_opts.SerializeToString(&bytes), "mlx_audio options serialize");
+  asrv1::TranscribeOptions decoded;
+  require(decoded.ParseFromString(bytes), "mlx_audio options parse");
+  require(decoded.has_mlx_audio() && decoded.mlx_audio().language() == "fr" &&
+              decoded.mlx_audio().max_new_tokens() == 2048 &&
+              decoded.mlx_audio().prompt() == "Initial prompt" &&
+              decoded.mlx_audio().revision() == "abcdef123456" &&
+              decoded.mlx_audio().supported_devices_size() == 2 &&
+              decoded.mlx_audio().supported_devices(0) == "mps" &&
+              decoded.mlx_audio().task() == asrv1::TASK_TRANSLATE &&
+              decoded.mlx_audio().task_raw() == "translate" &&
+              decoded.mlx_audio().has_transformers_fallback() &&
+              !decoded.mlx_audio().transformers_fallback() &&
+              decoded.mlx_audio().trust_remote_code(),
+          "all 9 InlineAsrMlxAudioOptions fields round-trip over protobuf");
+
+  decoded.clear_engine();
+  expect_unimplemented(decoded, "mlx_audio", "mlx_audio inline options alone");
+
+  decoded.set_engine(asrv1::ASR_ENGINE_KIND_WHISPER_CPP);
+  expect_invalid(decoded, "engine", "whisper_cpp engine conflicts with mlx_audio");
+
+  decoded.clear_engine();
+  decoded.mutable_transformers();
+  expect_invalid(decoded, "options", "mlx_audio conflicts with transformers");
+
+  for (const auto model : {asrv1::ASR_MODEL_TYPE_WHISPER_TINY_MLX_WHISPER,
+                           asrv1::ASR_MODEL_TYPE_WHISPER_TINY_MLX_AUDIO,
+                           asrv1::ASR_MODEL_TYPE_PARAKEET_CTC_1_1B_MLX_AUDIO,
+                           asrv1::ASR_MODEL_TYPE_PARAKEET_CTC_1_1B_TRANSFORMERS}) {
+    asrv1::TranscribeOptions preset_opt;
+    preset_opt.set_model_type(model);
+    require(preset_opt.model_type_raw().empty(), "enum value does not coerce into model_type_raw");
+    expect_unimplemented(preset_opt, "model_type", "new #5181 AsrModelType returns UNIMPLEMENTED");
+  }
+
+  asrv1::TranscribeOptions unknown_raw;
+  unknown_raw.set_model_type_raw("future_unlisted_asr_model");
+  require(!unknown_raw.has_model_type(), "unknown preset keeps model_type unset");
+  expect_unimplemented(unknown_raw, "model_type_raw", "unknown model_type_raw returns UNIMPLEMENTED");
+}
+
+void verify_service_info_backend() {
+  const auto* backend_field = asrv1::GetServiceInfoResponse::descriptor()->FindFieldByNumber(3);
+  require(backend_field != nullptr && backend_field->name() == "backend",
+          "GetServiceInfoResponse.backend sits at tag 3");
+  const auto* enum_field = asrv1::GetServiceInfoResponse::descriptor()->FindFieldByNumber(15);
+  require(enum_field != nullptr && enum_field->name() == "backend_enum",
+          "GetServiceInfoResponse.backend_enum sits at tag 15");
+
+  for (const auto& [name, expected] :
+       {std::pair{"cpu", asrv1::COMPUTE_BACKEND_CPU},
+        std::pair{"cuda", asrv1::COMPUTE_BACKEND_CUDA},
+        std::pair{"openvino", asrv1::COMPUTE_BACKEND_OPENVINO}}) {
+    asrv1::GetServiceInfoResponse info;
+    asr::populate_service_info_backend(name, &info);
+    std::string wire;
+    require(info.SerializeToString(&wire), "GetServiceInfoResponse serializes");
+    asrv1::GetServiceInfoResponse decoded;
+    require(decoded.ParseFromString(wire), "GetServiceInfoResponse parses");
+    require(decoded.backend() == name && decoded.has_backend_enum() &&
+                decoded.backend_enum() == expected,
+            std::string("known backend sets both raw and backend_enum for ") + name);
+  }
+
+  asrv1::GetServiceInfoResponse unknown;
+  asr::populate_service_info_backend("vulkan", &unknown);
+  std::string wire;
+  require(unknown.SerializeToString(&wire), "unknown backend serializes");
+  asrv1::GetServiceInfoResponse decoded_unknown;
+  require(decoded_unknown.ParseFromString(wire), "unknown backend parses");
+  require(decoded_unknown.backend() == "vulkan" && !decoded_unknown.has_backend_enum() &&
+              decoded_unknown.backend_enum() == asrv1::COMPUTE_BACKEND_UNSPECIFIED,
+          "unknown backend sets only raw and leaves backend_enum unset");
+}
+
 }  // namespace
 
 int main() {
@@ -182,6 +309,9 @@ int main() {
     verify_inline_options_unimplemented();
     verify_model_type_resolution();
     verify_task_and_task_raw();
+    verify_keep_media_option();
+    verify_mlx_audio_options();
+    verify_service_info_backend();
   } catch (const std::exception& ex) {
     std::println(stderr, "FAIL: {}", ex.what());
     return 1;
