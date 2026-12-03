@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.28
+# syntax=docker/dockerfile:1.29
 # grpc-asr — Intel OpenVINO image. Same layout as the CUDA Dockerfile and
 # Dockerfile.cpu: the build stage compiles whisper.cpp with ggml's OpenVINO
 # backend (GGML_OPENVINO, the whole Whisper graph on the device) and with
