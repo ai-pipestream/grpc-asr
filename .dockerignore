@@ -4,5 +4,6 @@
 # GRPC_ASR_TEST_REQUIRE_MODELS=1, so a missing model fails there; a
 # context without models and without that flag skips those tests (77).
 build/
+build-*/
 .git/
 .cache/

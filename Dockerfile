@@ -12,6 +12,7 @@
 # configure time when libcuda.so.1 is absent (GPU hosts still run them).
 
 ARG GRPC_ASR_RUNTIME_IMAGE=nvidia/cuda:13.5.0-runtime-ubuntu24.04
+ARG CUDA_ARCHITECTURES
 
 # ubuntu24.04 base with g++-14: the project builds as C++23 (std::println
 # needs libstdc++ 14+), and GCC 14 is the newest this base ships, so this
@@ -42,14 +43,21 @@ RUN --mount=type=cache,id=grpc-asr-ubuntu24-cuda13.5-gcc14-cxx23-grpc1.83.0-whis
     cmake -U 'GGML_*' -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
         -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
         -DGRPC_ASR_WERROR=ON -DGRPC_ASR_CUDA=ON \
+        ${CUDA_ARCHITECTURES:+-DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCHITECTURES} \
     && cmake --build /build --target grpc-asr-server grpc-asr-tests --parallel \
     && PATH=/opt/ffmpeg/bin:$PATH GRPC_ASR_TEST_FIXTURE_FFMPEG=/usr/bin/ffmpeg \
         ctest --test-dir /build -L asr --output-on-failure \
-    && mkdir -p /out && cp /build/grpc-asr-server /out/ \
+    && mkdir -p /out/tests && cp /build/grpc-asr-server /out/ \
+    && cp /build/asr-service-test /build/transcriber-test /out/tests/ \
+    && cp /build/_deps/whisper-src/samples/jfk.wav /out/tests/ \
     && cp -L /usr/lib/$(gcc -dumpmachine)/libopenh264.so.* /opt/ffmpeg/lib/ \
     && cp /usr/share/doc/libopenh264-dev/copyright /out/openh264-copyright
 
-FROM ${GRPC_ASR_RUNTIME_IMAGE}
+FROM ${GRPC_ASR_RUNTIME_IMAGE} AS runtime
+ARG TARGETARCH
+# Jetson uses the host L4T driver; container compat hooks cannot parse these
+# forward-compat libraries. Keep the standard x86 runtime unchanged.
+RUN if [ "$TARGETARCH" = arm64 ]; then rm -rf /usr/local/cuda-*/compat*; fi
 
 # libgomp1: whisper.cpp's ggml CPU backend uses OpenMP.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libgomp1 libcurl4t64 libssl3t64 \
@@ -95,3 +103,16 @@ ENV PATH=/opt/ffmpeg/bin:$PATH \
 USER 65532:65532
 EXPOSE 50055
 ENTRYPOINT ["/usr/local/bin/grpc-asr-server"]
+
+# Opt-in test image: production server bytes plus authored-fixture tools and
+# the actual loopback RPC gate. No models are copied into either image.
+FROM runtime AS qualification
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libopencore-amrnb0 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/tests/ /usr/local/libexec/asr-tests/
+ENV GRPC_ASR_TEST_FIXTURE_FFMPEG=/usr/bin/ffmpeg
+USER 65532:65532
+
+# Preserve the production image as the default build target.
+FROM runtime AS production
