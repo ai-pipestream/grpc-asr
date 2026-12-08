@@ -233,6 +233,7 @@ Config load_config_from_env() {
     };
     config.audio_event_models = audio_model_list("GRPC_ASR_AUDIO_EVENT_MODELS");
     config.speaker_embedding_models = audio_model_list("GRPC_ASR_SPEAKER_EMBEDDING_MODELS");
+    config.language_id_models = audio_model_list("GRPC_ASR_LANGUAGE_ID_MODELS");
     config.concurrency = configured_size("GRPC_ASR_CONCURRENCY", config.concurrency, 1, 64);
     config.warmup = configured_bool("GRPC_ASR_WARMUP", config.warmup);
     config.queue_timeout_seconds = configured_size("GRPC_ASR_QUEUE_TIMEOUT_SECONDS",

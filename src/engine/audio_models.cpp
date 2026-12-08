@@ -15,6 +15,7 @@ namespace {
 constexpr std::string_view kFetchScript = "scripts/fetch-audio-models.sh";
 constexpr std::string_view kEventSetting = "GRPC_ASR_AUDIO_EVENT_MODELS";
 constexpr std::string_view kSpeakerSetting = "GRPC_ASR_SPEAKER_EMBEDDING_MODELS";
+constexpr std::string_view kLanguageSetting = "GRPC_ASR_LANGUAGE_ID_MODELS";
 
 double mebibytes(uint64_t bytes) {
     return static_cast<double>(bytes) / (1024.0 * 1024.0);
@@ -56,11 +57,12 @@ const AudioModelCatalogEntry& known_model(const std::string& id, AudioModelTask 
     return *entry;
 }
 
-// The path of the entry's weights, and of its config when it has one
-// (else empty), both checked against their pins.
+// The path of the entry's weights, and of its config and its head when it
+// has them (else empty), each checked against its pin.
 struct PinnedFiles {
     std::string weights;
     std::string config;
+    std::string head;
 };
 
 PinnedFiles pinned_files(const AudioModelCatalogEntry& entry, const std::string& models_dir,
@@ -72,6 +74,10 @@ PinnedFiles pinned_files(const AudioModelCatalogEntry& entry, const std::string&
     if (!entry.config_file.empty()) {
         files.config = (dir / entry.config_file).string();
         require_pinned(files.config, entry.config_sha256, entry, models_dir, setting);
+    }
+    if (!entry.head_file.empty()) {
+        files.head = (dir / entry.head_file).string();
+        require_pinned(files.head, entry.head_sha256, entry, models_dir, setting);
     }
     return files;
 }
@@ -130,7 +136,8 @@ asrv1::AudioModelInfo* describe_model(const AudioModelCatalogEntry& catalog, con
 }  // namespace
 
 AudioModels::AudioModels(const Config& config, const ModelPool& pool) {
-    if (config.audio_event_models.empty() && config.speaker_embedding_models.empty()) {
+    if (config.audio_event_models.empty() && config.speaker_embedding_models.empty() &&
+        config.language_id_models.empty()) {
         return;
     }
     AudioModelDevice device;
@@ -141,8 +148,12 @@ AudioModels::AudioModels(const Config& config, const ModelPool& pool) {
         // OpenVINO in encoder mode runs Whisper's encoder from an IR and
         // starts no ggml device; there is nothing for a ggml graph to run
         // on but the CPU, which nobody asked for.
+        const std::string_view setting = !config.audio_event_models.empty() ? kEventSetting
+                                         : !config.speaker_embedding_models.empty()
+                                             ? kSpeakerSetting
+                                             : kLanguageSetting;
         throw std::invalid_argument(
-            std::string(config.audio_event_models.empty() ? kSpeakerSetting : kEventSetting) +
+            std::string(setting) +
             " needs GRPC_ASR_OPENVINO_MODE=full under GRPC_ASR_BACKEND=openvino: the encoder "
             "mode has no OpenVINO device for an audio model's graph, and nothing runs on the "
             "CPU instead");
@@ -189,6 +200,27 @@ AudioModels::AudioModels(const Config& config, const ModelPool& pool) {
         print_licence(entry);
         speaker_models_.push_back(std::move(loaded));
     }
+
+    for (const std::string& id : config.language_id_models) {
+        const AudioModelCatalogEntry& entry = known_model(
+            id, AudioModelTask::kLanguageId, kLanguageSetting, "a language identification model");
+        const PinnedFiles files = pinned_files(entry, config.models_dir, kLanguageSetting);
+
+        Loaded<LanguageIdModel> loaded;
+        loaded.catalog = &entry;
+        loaded.model = std::make_unique<LanguageIdModel>(id, files.weights, files.head,
+                                                         files.config, device, threads);
+        const LanguageIdModel& model = *loaded.model;
+        std::println("grpc-asr audio model loaded: {} (spoken language, {} languages) on {}; "
+                     "weights {:.1f} MiB and working memory {:.1f} MiB on the device; compute "
+                     "nodes on the device: {}/{}; warmup {}ms",
+                     id, model.labels().size(), model.device_label(),
+                     mebibytes(model.weights_bytes()), mebibytes(model.compute_bytes()),
+                     model.warmup_placement().on_device, model.warmup_placement().compute_nodes,
+                     model.warmup_ms());
+        print_licence(entry);
+        language_models_.push_back(std::move(loaded));
+    }
 }
 
 AudioModels::~AudioModels() = default;
@@ -209,6 +241,14 @@ std::string AudioModels::speaker_model_ids() const {
     return loaded_ids(speaker_models_);
 }
 
+LanguageIdModel* AudioModels::language_model(std::string_view id) const {
+    return find_loaded(language_models_, id);
+}
+
+std::string AudioModels::language_model_ids() const {
+    return loaded_ids(language_models_);
+}
+
 void AudioModels::describe(asrv1::GetServiceInfoResponse* response) const {
     for (const auto& loaded : event_models_) {
         describe_model(*loaded.catalog, *loaded.model, asrv1::AUDIO_MODEL_TASK_EVENT_TAGS, response)
@@ -218,6 +258,11 @@ void AudioModels::describe(asrv1::GetServiceInfoResponse* response) const {
         describe_model(*loaded.catalog, *loaded.model, asrv1::AUDIO_MODEL_TASK_SPEAKER_EMBEDDING,
                        response)
             ->set_embedding_dimensions(static_cast<uint32_t>(loaded.model->dimensions()));
+    }
+    for (const auto& loaded : language_models_) {
+        describe_model(*loaded.catalog, *loaded.model, asrv1::AUDIO_MODEL_TASK_LANGUAGE_ID,
+                       response)
+            ->set_class_count(static_cast<uint32_t>(loaded.model->labels().size()));
     }
 }
 

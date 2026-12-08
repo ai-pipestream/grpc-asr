@@ -132,6 +132,13 @@ void AsrDocumentFold::consume(const asrv1::TranscribeResponse& event) {
             // (SpeakerEmbeddingWindow), for the same reason: a vector of
             // floats has no typed slot in the vendored Document schema.
             return;
+        case asrv1::TranscribeResponse::kLanguageId:
+            // The spoken language model's reading stays on the typed stream
+            // as well (LanguageIdWindow and the trailer's
+            // LanguageIdSummary). The Document keeps the language the
+            // transcript was decoded in; a second model's opinion is not
+            // written over it.
+            return;
         case asrv1::TranscribeResponse::kPartialSegment:
         case asrv1::TranscribeResponse::kDocument:
         case asrv1::TranscribeResponse::EVENT_NOT_SET:

@@ -41,8 +41,10 @@ Document and provides extension fallback when magic sniffing is inconclusive),
 non-speech token suppression), `channel_mode` (`MIXDOWN` or `PER_CHANNEL`),
 `remote` (allowlisted outbound OpenAI-compatible transcription), and
 `audio_events` (sound event tags from an audio model the server loaded; see
-3c) and `speaker_embeddings` (a speaker embedding per window, from a
-speaker embedding model the server loaded; see 3c).
+3c), `speaker_embeddings` (a speaker embedding per window, from a
+speaker embedding model the server loaded; see 3c) and `language_id` (the
+spoken language per window, from a spoken language model the server
+loaded; see 3c).
 
 Events, in order:
 
@@ -197,7 +199,8 @@ for CED), and the results leave on the same stream as the segments:
   memory, node placement, licence, origin and weights hash.
 
 Models are named in `GRPC_ASR_AUDIO_EVENT_MODELS` (and
-`GRPC_ASR_SPEAKER_EMBEDDING_MODELS`, below) and loaded at startup on the
+`GRPC_ASR_SPEAKER_EMBEDDING_MODELS` and `GRPC_ASR_LANGUAGE_ID_MODELS`,
+below) and loaded at startup on the
 backend's device. The catalogue (`src/engine/audio_model_catalog.cpp`)
 pins each model's publisher repository, revision, file hashes and licence;
 the server loads only files with the pinned SHA-256 from
@@ -241,7 +244,8 @@ events:
 - `TranscriptComplete.speaker_embedding_summary`: model, window count,
   dimensions, hop, and the audio covered (an overlap counted once).
 
-ECAPA-TDNN (`src/engine/speaker_embedding_model.cpp`) is SpeechBrain's
+ECAPA-TDNN (`src/engine/ecapa_network.cpp`, wrapped for this task by
+`src/engine/speaker_embedding_model.cpp`) is SpeechBrain's
 `speechbrain/spkrec-ecapa-voxceleb`: 80 mel filterbank bands
 (`FbankFrontend` in `src/engine/audio_features.cpp`, matching SpeechBrain's
 `Fbank`), each band's mean over the window removed, then a convolution,
@@ -278,10 +282,51 @@ within about 0.6 on values in the tens, a cosine of 0.99995, which is far
 inside what separates two speakers (two windows of one voice in one recording score about 0.65; SpeechBrain's
 own threshold for "same speaker" is 0.25).
 
-The folded Document carries neither the tags nor the embeddings: the
-vendored Document schema has no typed slot for sound events or for a
-vector of floats, and nothing is written to a custom field in their place.
-They stay on the typed stream until the schema gains one.
+Spoken language identification (`TranscribeOptions.language_id`, models in
+`GRPC_ASR_LANGUAGE_ID_MODELS`) is the third task on that path:
+
+- `LanguageIdWindow` (response event 9): one per window, as soon as its
+  audio is decoded, with the window's time range and the `top_k` most
+  probable languages (default 5), each a `LanguageScore` with the model's
+  class index, code, name and probability. The windows tile the audio (the
+  hop is the window, not an option) and its end is covered as for the
+  speaker embeddings.
+- `TranscriptComplete.language_id_summary`: per language reported in at
+  least one window, its probability averaged over every window (each
+  window counts the same), its highest probability and the number of
+  windows it led; highest mean first.
+
+The model (`src/engine/language_id_model.cpp`) is SpeechBrain's
+`speechbrain/lang-id-voxlingua107-ecapa`: the same ECAPA-TDNN with 60 mel
+bands and a 256-value embedding, and on it SpeechBrain's classifier, which
+is two linear layers with a leaky ReLU and a BatchNorm in front of each.
+`EcapaNetwork` takes the classifier as an optional head of the same graph
+(554 compute nodes), so the encoder, the head and the placement check are
+one piece of code for both tasks. The two BatchNorms are folded into the
+linear layers that follow them, and the leaky ReLU is written as a ReLU
+and two scalings, which every backend has. The graph ends at the 107
+logits; the softmax runs on the CPU in double precision, so a window's
+probabilities sum to 1 whatever the device's arithmetic. The model is
+three pinned files (encoder, classifier, labels); the label file is the
+publisher's `label_encoder.txt`, parsed strictly: every index from 0 to
+106 exactly once, each `code: name`, or the server does not start. Codes
+and names are passed on as published (`iw`, `jw`), not mapped to
+Whisper's.
+
+It is a second reading and stays one. Whisper's own language detection
+decides what the transcript is decoded in, as before; the language model's
+windows and summary are reported beside it and never fed back, because 3 s
+of sound are often wrong between related languages (a Spanish telephone
+recording in the tests goes to Galician, Catalan and Spanish in turns) and
+a reader who wants one answer is better placed to weigh the two. On the
+CPU backend the probabilities are SpeechBrain's to four decimals; on an
+OpenVINO device, in 16-bit floats, to about 0.01.
+
+The folded Document carries none of the three: the vendored Document
+schema has no typed slot for sound events, for a vector of floats or for a
+second language reading, and nothing is written to a custom field or over
+the transcript's language in their place. They stay on the typed stream
+until the schema gains one.
 
 ## 4. Mapping to Document (implemented in-repo)
 
