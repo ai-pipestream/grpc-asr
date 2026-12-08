@@ -42,53 +42,13 @@ void SpeakerEmbeddingTotals::fill(const SpeakerEmbeddingModel& model,
 
 SpeakerEmbedder::SpeakerEmbedder(SpeakerEmbeddingModel& model, SpeakerEmbeddingSettings settings,
                                  std::optional<uint32_t> channel, Sink sink)
-    : model_(model), settings_(settings), channel_(channel), sink_(std::move(sink)) {
-    kept_.reserve(model_.window_samples() + settings_.hop_samples);
-}
+    : model_(model),
+      channel_(channel),
+      sink_(std::move(sink)),
+      windows_(model.window_samples(), settings.hop_samples,
+               [this](std::span<const float> pcm, uint64_t start) { return emit(pcm, start); }) {}
 
-void SpeakerEmbedder::feed(std::span<const float> pcm) {
-    const uint64_t window = model_.window_samples();
-    while (!pcm.empty() && !stopped_) {
-        // Up to the sample that completes the next window.
-        const size_t take = static_cast<size_t>(
-            std::min<uint64_t>(pcm.size(), next_start_ + window - consumed_));
-        kept_.insert(kept_.end(), pcm.begin(), pcm.begin() + static_cast<std::ptrdiff_t>(take));
-        consumed_ += take;
-        pcm = pcm.subspan(take);
-        if (consumed_ < next_start_ + window) {
-            continue;
-        }
-        const size_t offset = static_cast<size_t>(next_start_ - kept_from_);
-        emit(std::span<const float>(kept_).subspan(offset, static_cast<size_t>(window)),
-             next_start_);
-        // The window just embedded stays: the last window of the audio may
-        // have to start inside it.
-        kept_.erase(kept_.begin(), kept_.begin() + static_cast<std::ptrdiff_t>(offset));
-        kept_from_ = next_start_;
-        next_start_ += settings_.hop_samples;
-    }
-}
-
-void SpeakerEmbedder::finish() {
-    if (finished_ || stopped_) {
-        return;
-    }
-    finished_ = true;
-    const uint64_t window = model_.window_samples();
-    if (consumed_ == 0 || consumed_ == covered_until_) {
-        return;
-    }
-    if (consumed_ < window) {
-        emit(kept_, 0);
-        return;
-    }
-    const uint64_t start = consumed_ - window;
-    emit(std::span<const float>(kept_).subspan(static_cast<size_t>(start - kept_from_),
-                                               static_cast<size_t>(window)),
-         start);
-}
-
-void SpeakerEmbedder::emit(std::span<const float> pcm, uint64_t start) {
+bool SpeakerEmbedder::emit(std::span<const float> pcm, uint64_t start) {
     const std::vector<float> values = model_.embed(pcm);
     const uint64_t rate = model_.sample_rate();
     const uint64_t end = start + pcm.size();
@@ -103,13 +63,9 @@ void SpeakerEmbedder::emit(std::span<const float> pcm, uint64_t start) {
     }
     window.mutable_values()->Add(values.begin(), values.end());
 
-    covered_until_ = end;
     totals_.windows++;
     totals_.embedded_ms = end * 1000ULL / rate;
-
-    if (!sink_(window)) {
-        stopped_ = true;
-    }
+    return sink_(window);
 }
 
 }  // namespace asr::engine

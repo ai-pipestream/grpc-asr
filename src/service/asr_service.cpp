@@ -16,10 +16,11 @@
 #include "cancellation.h"
 #include "document/document_fold.h"
 #include "engine/audio_event_tagger.h"
-#include "engine/speaker_embedder.h"
 #include "engine/docling_asr_options.h"
+#include "engine/language_id_tagger.h"
 #include "engine/remote_engine.h"
 #include "engine/remote_options.h"
+#include "engine/speaker_embedder.h"
 #include "engine/transcriber.h"
 #include "media/audio_decoder.h"
 #include "media/byte_stream.h"
@@ -225,6 +226,9 @@ struct PreparedCall {
     // The same for TranscribeOptions.speaker_embeddings.
     engine::SpeakerEmbeddingModel* speaker_model = nullptr;
     engine::SpeakerEmbeddingSettings speaker_settings;
+    // The same for TranscribeOptions.language_id.
+    engine::LanguageIdModel* language_model = nullptr;
+    engine::LanguageIdSettings language_settings;
 };
 
 // Sound event tagging for one stream: taps the PCM each transcription pulls,
@@ -357,27 +361,94 @@ class SpeakerEmbeddingRun {
     std::vector<std::unique_ptr<engine::SpeakerEmbedder>> embedders_;
 };
 
+// Spoken language identification for one stream, tapped from the PCM the
+// same way: one tagger per channel, its windows leaving on the stream
+// between the segments.
+class LanguageIdRun {
+  public:
+    LanguageIdRun(const PreparedCall& call, LockedWriter& writer)
+        : model_(call.language_model), settings_(call.language_settings), writer_(writer) {}
+
+    // `read` itself when language identification is off; otherwise a
+    // reader that hands on exactly what `read` returns and feeds the same
+    // samples to a tagger.
+    engine::Transcriber::PcmRead tap(engine::Transcriber::PcmRead read,
+                                     std::optional<uint32_t> channel) {
+        if (model_ == nullptr) {
+            return read;
+        }
+        engine::LanguageIdTagger* tagger = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            taggers_.push_back(std::make_unique<engine::LanguageIdTagger>(
+                *model_, settings_, channel, [this](const asrv1::LanguageIdWindow& window) {
+                    asrv1::TranscribeResponse response;
+                    *response.mutable_language_id() = window;
+                    return writer_.write(response);
+                }));
+            tagger = taggers_.back().get();
+        }
+        return [read = std::move(read), tagger](float* out, size_t max_samples) {
+            const size_t got = read(out, max_samples);
+            if (got > 0) {
+                tagger->feed({out, got});
+            }
+            return got;
+        };
+    }
+
+    // Every channel's audio has ended: scores the end of each channel that
+    // its full windows left uncovered and writes the totals to the trailer.
+    // Returns false when the client went away meanwhile.
+    bool finish(asrv1::TranscriptComplete* complete) {
+        if (model_ == nullptr) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        engine::LanguageIdTotals totals;
+        for (const std::unique_ptr<engine::LanguageIdTagger>& tagger : taggers_) {
+            tagger->finish();
+            if (tagger->stopped()) {
+                return false;
+            }
+            totals.merge(tagger->totals());
+        }
+        totals.fill(*model_, complete->mutable_language_id_summary());
+        return true;
+    }
+
+  private:
+    engine::LanguageIdModel* model_;
+    engine::LanguageIdSettings settings_;
+    LockedWriter& writer_;
+    std::mutex mutex_;
+    std::vector<std::unique_ptr<engine::LanguageIdTagger>> taggers_;
+};
+
 // Everything that listens to a stream's decoded audio beside the
 // transcription: the audio is decoded once and each model hears the same
 // samples the transcript is made from.
 class AudioTaps {
   public:
     AudioTaps(const PreparedCall& call, LockedWriter& writer)
-        : events_(call, writer), speakers_(call, writer) {}
+        : events_(call, writer), speakers_(call, writer), languages_(call, writer) {}
 
     engine::Transcriber::PcmRead tap(engine::Transcriber::PcmRead read,
                                      std::optional<uint32_t> channel) {
-        return speakers_.tap(events_.tap(std::move(read), channel), channel);
+        return languages_.tap(speakers_.tap(events_.tap(std::move(read), channel), channel),
+                              channel);
     }
 
     // The audio has ended; false when the client went away meanwhile.
     bool finish(asrv1::TranscriptComplete* complete) {
-        return events_.finish(complete) && speakers_.finish(complete);
+        return events_.finish(complete) && speakers_.finish(complete) &&
+               languages_.finish(complete);
     }
 
   private:
     AudioEventRun events_;
     SpeakerEmbeddingRun speakers_;
+    LanguageIdRun languages_;
 };
 
 grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
@@ -1126,6 +1197,12 @@ grpc::Status AsrServiceImpl::Transcribe(
                        "TranscribeOptions.speaker_embeddings cannot be combined with remote: a "
                        "remote transcription decodes no audio on this server to embed"});
     }
+    if (options.has_remote() && options.has_language_id()) {
+        return reject(StreamEndResult::kInvalidMedia,
+                      {grpc::StatusCode::INVALID_ARGUMENT,
+                       "TranscribeOptions.language_id cannot be combined with remote: a remote "
+                       "transcription decodes no audio on this server to listen to"});
+    }
     if (options.has_remote()) {
         if (grpc::Status status = engine::validate_remote_options(options.remote()); !status.ok()) {
             return reject(StreamEndResult::kInvalidMedia, std::move(status));
@@ -1237,6 +1314,32 @@ grpc::Status AsrServiceImpl::Transcribe(
         }
         if (const auto problem = engine::parse_speaker_embedding_options(
                 options.speaker_embeddings(), *call.speaker_model, &call.speaker_settings);
+            problem.has_value()) {
+            return reject(StreamEndResult::kInvalidMedia,
+                          {grpc::StatusCode::INVALID_ARGUMENT, *problem});
+        }
+    }
+
+    if (options.has_language_id()) {
+        // And again: the spoken language or an error, before any media is
+        // read.
+        const std::string& wanted = options.language_id().model();
+        call.language_model = audio_models_.language_model(wanted);
+        if (call.language_model == nullptr) {
+            if (audio_models_.language_model("") == nullptr) {
+                return reject(StreamEndResult::kInvalidMedia,
+                              {grpc::StatusCode::FAILED_PRECONDITION,
+                               "TranscribeOptions.language_id: this server loaded no spoken "
+                               "language model (GRPC_ASR_LANGUAGE_ID_MODELS is empty)"});
+            }
+            return reject(StreamEndResult::kInvalidMedia,
+                          {grpc::StatusCode::INVALID_ARGUMENT,
+                           "spoken language model '" + wanted + "' is not loaded (loaded: " +
+                               audio_models_.language_model_ids() + ")"});
+        }
+        if (const auto problem = engine::parse_language_id_options(
+                options.language_id(), call.language_model->labels().size(),
+                &call.language_settings);
             problem.has_value()) {
             return reject(StreamEndResult::kInvalidMedia,
                           {grpc::StatusCode::INVALID_ARGUMENT, *problem});

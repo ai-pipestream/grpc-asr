@@ -54,9 +54,16 @@ void verify_catalogue() {
                 id + " pins its config's SHA-256 when it has a config");
         require(!entry.license.empty() && !entry.training_data.empty(),
                 id + " states its licence and training data");
-        require(!entry.weights_file.contains('/') && !entry.config_file.contains('/') &&
-                    !entry.weights_file.starts_with('.') && !entry.config_file.starts_with('.'),
-                id + " names plain files");
+        require(entry.head_file.empty() ? entry.head_sha256.empty()
+                                        : is_lower_hex(entry.head_sha256, 64),
+                id + " pins its head's SHA-256 when it has a head");
+        for (const std::string_view file :
+             {entry.weights_file, entry.config_file, entry.head_file}) {
+            require(!file.contains('/') && !file.starts_with('.'), id + " names plain files");
+        }
+        require(entry.weights_file != entry.config_file && entry.weights_file != entry.head_file &&
+                    (entry.head_file.empty() || entry.head_file != entry.config_file),
+                id + " names each file once");
         require(entry.source_url() == "https://huggingface.co/" + std::string(entry.repository) +
                                           "/tree/" + std::string(entry.revision),
                 id + " source_url");
@@ -79,6 +86,8 @@ void verify_catalogue() {
             "ids are listed by task: " + ids);
     require(asr::engine::audio_model_ids(AudioModelTask::kSpeakerEmbedding) == "ecapa-voxceleb",
             "the speaker embedding models are listed");
+    require(asr::engine::audio_model_ids(AudioModelTask::kLanguageId) == "voxlingua107-ecapa",
+            "the spoken language models are listed");
 }
 
 // The "pin a|b|c..." lines of the script, split on '|'.
@@ -113,7 +122,7 @@ void verify_script(const std::string& path) {
         const AudioModelCatalogEntry& entry = catalogue[i];
         const std::vector<std::string>& pin = pins[i];
         const std::string id(entry.id);
-        require(pin.size() == 10, id + ": the script's pin has ten fields");
+        require(pin.size() == 12, id + ": the script's pin has twelve fields");
         const auto same = [&](size_t field, std::string_view expected, const char* what) {
             require(pin[field] == expected, id + ": the script's " + what + " is '" + pin[field] +
                                                 "', the catalogue's '" + std::string(expected) +
@@ -126,8 +135,10 @@ void verify_script(const std::string& path) {
         same(4, entry.weights_sha256, "weights SHA-256");
         same(5, entry.config_file, "config file");
         same(6, entry.config_sha256, "config SHA-256");
-        same(7, entry.license, "licence");
-        same(8, entry.non_commercial ? "true" : "false", "non-commercial mark");
+        same(7, entry.head_file, "head file");
+        same(8, entry.head_sha256, "head SHA-256");
+        same(9, entry.license, "licence");
+        same(10, entry.non_commercial ? "true" : "false", "non-commercial mark");
     }
     // The script asks before it downloads, and has a separate flag for a
     // non-commercial licence.

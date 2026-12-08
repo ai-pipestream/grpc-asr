@@ -29,7 +29,15 @@ namespace {
 // (model card of speechbrain/spkrec-ecapa-voxceleb), trained on VoxCeleb1
 // and VoxCeleb2. The file is a PyTorch checkpoint, read as data only
 // (src/engine/torch_checkpoint.h).
-constexpr std::array<AudioModelCatalogEntry, 5> kCatalog{{
+//
+// The VoxLingua107 spoken language classifier (Valk and Alumäe, "VoxLingua107:
+// a Dataset for Spoken Language Recognition", arXiv 2011.12998) as trained
+// and published by SpeechBrain: the same ECAPA-TDNN over 60 mel bands with
+// a classifier over 107 languages on its 256-value embedding. Weights
+// Apache-2.0 (model card of speechbrain/lang-id-voxlingua107-ecapa), trained
+// on VoxLingua107. The encoder and the classifier are two checkpoints; the
+// config file is the publisher's list of the languages.
+constexpr std::array<AudioModelCatalogEntry, 6> kCatalog{{
     {
         .id = "ced-tiny",
         .task = AudioModelTask::kEventTags,
@@ -39,6 +47,8 @@ constexpr std::array<AudioModelCatalogEntry, 5> kCatalog{{
         .weights_sha256 = "0e086f0cd62814c6def89001f3f25193f75955696f6975ef6800af31d00d6dd7",
         .config_file = "config.json",
         .config_sha256 = "3a060c57c28b8138cf66bbab2c0dcab79f07c871b600f52a06f2652bf3cad2bd",
+        .head_file = "",
+        .head_sha256 = "",
         .license = "Apache-2.0",
         .non_commercial = false,
         .training_data = "AudioSet",
@@ -52,6 +62,8 @@ constexpr std::array<AudioModelCatalogEntry, 5> kCatalog{{
         .weights_sha256 = "e4070d02ca53ec7a1df83bbf779a0e70bc2bbc0a9bacde6330e1dc37c990b215",
         .config_file = "config.json",
         .config_sha256 = "4036cba16f3759f5588e731029327969ff30a475fe23268fa698530cd7fd10ea",
+        .head_file = "",
+        .head_sha256 = "",
         .license = "Apache-2.0",
         .non_commercial = false,
         .training_data = "AudioSet",
@@ -65,6 +77,8 @@ constexpr std::array<AudioModelCatalogEntry, 5> kCatalog{{
         .weights_sha256 = "a495e319a620dec4c8b7ca7bb927667ed68169a9efc1a943ccbf5d5c6f9c0c71",
         .config_file = "config.json",
         .config_sha256 = "8b76f3ed8b7a443cbcc7d124d23c7faf222e690f338e4753920697282978cac9",
+        .head_file = "",
+        .head_sha256 = "",
         .license = "Apache-2.0",
         .non_commercial = false,
         .training_data = "AudioSet",
@@ -78,6 +92,8 @@ constexpr std::array<AudioModelCatalogEntry, 5> kCatalog{{
         .weights_sha256 = "314935693ed1dcef07576ca0c41277c51c642f3847bc5eb03918c5277eb79af9",
         .config_file = "config.json",
         .config_sha256 = "ac55e3cecfd75f3cd2e1b1a22ad3f74b4b197655efd7e3a14dd5228293b32dfb",
+        .head_file = "",
+        .head_sha256 = "",
         .license = "Apache-2.0",
         .non_commercial = false,
         .training_data = "AudioSet",
@@ -91,9 +107,26 @@ constexpr std::array<AudioModelCatalogEntry, 5> kCatalog{{
         .weights_sha256 = "0575cb64845e6b9a10db9bcb74d5ac32b326b8dc90352671d345e2ee3d0126a2",
         .config_file = "",
         .config_sha256 = "",
+        .head_file = "",
+        .head_sha256 = "",
         .license = "Apache-2.0",
         .non_commercial = false,
         .training_data = "VoxCeleb1 and VoxCeleb2",
+    },
+    {
+        .id = "voxlingua107-ecapa",
+        .task = AudioModelTask::kLanguageId,
+        .repository = "speechbrain/lang-id-voxlingua107-ecapa",
+        .revision = "0253049ae131d6a4be1c4f0d8b0ff483a0f8c8e9",
+        .weights_file = "embedding_model.ckpt",
+        .weights_sha256 = "ab750d5c06d713477045fa798fab5d33e959dbc0dfe4de510a9a47844c79a19a",
+        .config_file = "label_encoder.txt",
+        .config_sha256 = "9f566d83c4f19168be4a0bf86c0c7dac7d3264a95105bcbf33a7c32b83ccc17f",
+        .head_file = "classifier.ckpt",
+        .head_sha256 = "a50d9024ff58d317031c9787d4c6c614d454a87a8ef32f9d36338cd3ff57adbc",
+        .license = "Apache-2.0",
+        .non_commercial = false,
+        .training_data = "VoxLingua107",
     },
 }};
 

@@ -10,6 +10,7 @@ namespace asr::engine {
 enum class AudioModelTask {
     kEventTags,
     kSpeakerEmbedding,
+    kLanguageId,
 };
 
 // One published audio model this build knows how to run: where its weights
@@ -35,6 +36,10 @@ struct AudioModelCatalogEntry {
     // Both empty for a model whose sizes are in the weights file alone.
     std::string_view config_file;
     std::string_view config_sha256;
+    // A second weights file, for a model published as an encoder and a head
+    // on it (a classifier). Both empty for a model in one weights file.
+    std::string_view head_file;
+    std::string_view head_sha256;
     // SPDX identifier of the licence the publisher states for the weights.
     std::string_view license;
     bool non_commercial;

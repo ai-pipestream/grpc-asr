@@ -28,8 +28,9 @@
 #   5. with GRPC_ASR_PARAKEET_MODEL set (#35): the same with Parakeet as the
 #      streaming model, with the compute nodes of its encoder, predictor and
 #      joint graphs on the device, and more GPU memory in use than in step 4;
-#   6. with GRPC_ASR_AUDIO_EVENT_MODELS (e.g. "ced-base") or
-#      GRPC_ASR_SPEAKER_EMBEDDING_MODELS (e.g. "ecapa-voxceleb") set, the
+#   6. with GRPC_ASR_AUDIO_EVENT_MODELS (e.g. "ced-base"),
+#      GRPC_ASR_SPEAKER_EMBEDDING_MODELS (e.g. "ecapa-voxceleb") or
+#      GRPC_ASR_LANGUAGE_ID_MODELS (e.g. "voxlingua107-ecapa") set, the
 #      models downloaded into <models-dir>/audio/ with
 #      scripts/fetch-audio-models.sh: each audio model must log that it
 #      loaded on CUDA<n> with every compute node on the device, its
@@ -185,16 +186,17 @@ if [ -n "${GRPC_ASR_PARAKEET_MODEL:-}" ]; then
   echo "GPU memory with Parakeet: $with_parakeet MiB"
   docker rm -f "$server" >/dev/null
 fi
-# Step 6: audio models beside Whisper, when GRPC_ASR_AUDIO_EVENT_MODELS or
-# GRPC_ASR_SPEAKER_EMBEDDING_MODELS names them. Same rule as Whisper: on the
-# card, whole, or no startup.
-audio_models="${GRPC_ASR_AUDIO_EVENT_MODELS:-},${GRPC_ASR_SPEAKER_EMBEDDING_MODELS:-}"
+# Step 6: audio models beside Whisper, when GRPC_ASR_AUDIO_EVENT_MODELS,
+# GRPC_ASR_SPEAKER_EMBEDDING_MODELS or GRPC_ASR_LANGUAGE_ID_MODELS names
+# them. Same rule as Whisper: on the card, whole, or no startup.
+audio_models="${GRPC_ASR_AUDIO_EVENT_MODELS:-},${GRPC_ASR_SPEAKER_EMBEDDING_MODELS:-},${GRPC_ASR_LANGUAGE_ID_MODELS:-}"
 audio_models=${audio_models//,/ }
 if [ -n "${audio_models// /}" ]; then
   echo "== boot with the GPU and audio models: $audio_models"
   docker run -d --name "$server" -p 127.0.0.1::9464 "${run_args[@]}" "${base_env[@]}" \
     -e "GRPC_ASR_AUDIO_EVENT_MODELS=${GRPC_ASR_AUDIO_EVENT_MODELS:-}" \
     -e "GRPC_ASR_SPEAKER_EMBEDDING_MODELS=${GRPC_ASR_SPEAKER_EMBEDDING_MODELS:-}" \
+    -e "GRPC_ASR_LANGUAGE_ID_MODELS=${GRPC_ASR_LANGUAGE_ID_MODELS:-}" \
     --gpus all "$image" >/dev/null
   listening=false
   for _ in $(seq 1 600); do

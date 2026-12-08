@@ -179,6 +179,26 @@ message TranscribeOptions {
   // options are out of range. Not available with `remote`, which decodes
   // no audio here (INVALID_ARGUMENT).
   SpeakerEmbeddingOptions speaker_embeddings = 24;
+
+  // Identify the spoken language from the sound of the audio, beside the
+  // transcript. Setting this message turns it on: the server runs a spoken
+  // language model over the same decoded audio the transcript is made from
+  // and emits one LanguageIdWindow per stretch as it is decoded, then a
+  // LanguageIdSummary on the trailer.
+  //
+  // This is a second, independent reading. It does not choose or change
+  // the language the transcription decodes in: `language`,
+  // Segment.language and TranscriptComplete.language(s) stay the speech
+  // model's own. The two can disagree, and a reader that wants one answer
+  // decides which to trust (this model knows 107 languages and hears only
+  // the sound; the speech model also has to make words of it).
+  //
+  // Requires a spoken language model on the server
+  // (GetServiceInfoResponse.audio_models); FAILED_PRECONDITION when none is
+  // loaded, INVALID_ARGUMENT when the named model is not loaded or the
+  // options are out of range. Not available with `remote`, which decodes
+  // no audio here (INVALID_ARGUMENT).
+  LanguageIdOptions language_id = 25;
 }
 
 // What to tag and how much of it to report. Every field has a server
@@ -214,6 +234,20 @@ message SpeakerEmbeddingOptions {
   // finer time resolution at the cost of one inference per hop. From 250
   // to the window length; anything else fails with INVALID_ARGUMENT.
   uint32 hop_ms = 2;
+}
+
+// Which model names the language and how many candidates a window reports.
+// Every field has a server default, so an empty message is a complete
+// request.
+message LanguageIdOptions {
+  // Spoken language model id, e.g. "voxlingua107-ecapa". Empty means the
+  // first model in the server's GRPC_ASR_LANGUAGE_ID_MODELS list. An id
+  // the server did not load fails with INVALID_ARGUMENT, never a download.
+  string model = 1;
+  // Most languages reported per window, most probable first. Zero means
+  // the server default of 5; more than the model has languages fails with
+  // INVALID_ARGUMENT.
+  uint32 top_k = 2;
 }
 
 // Decoder settings for the local whisper.cpp engine.
@@ -570,7 +604,63 @@ message TranscribeResponse {
     // TranscribeOptions.speaker_embeddings was set. Windows arrive as the
     // audio is decoded, in time order per channel.
     SpeakerEmbeddingWindow speaker_embedding = 8;
+    // The languages one stretch of the audio sounds like, only when
+    // TranscribeOptions.language_id was set. Windows arrive as the audio
+    // is decoded, in time order per channel.
+    LanguageIdWindow language_id = 9;
   }
+}
+
+// What a spoken language model makes of one stretch of audio.
+//
+// The model scores whatever the stretch holds: the server does not look
+// for speech first, so a stretch of music or silence gets languages too.
+// One window is three seconds of sound and a single one is often wrong,
+// between related languages above all; LanguageIdSummary.languages, the
+// mean over every window, is the steadier reading.
+message LanguageIdWindow {
+  // Zero-based window index, counted per channel.
+  uint32 index = 1;
+  // Window start in milliseconds from the beginning of the media.
+  uint64 start_ms = 2;
+  // Window end in milliseconds from the beginning of the media. Windows
+  // are as long as the model's input (3000 ms for VoxLingua107 ECAPA) and
+  // tile the audio. Two exceptions, both at the end of the audio: the last
+  // window ends where the audio does and starts one window length before
+  // that, so it overlaps the one before it when the audio is not a whole
+  // number of windows long; and audio shorter than one window gives a
+  // single window as long as the audio, scored with the audio repeated to
+  // fill the model's input.
+  uint64 end_ms = 3;
+  // The most probable languages, most probable first, at most
+  // LanguageIdOptions.top_k of them. Never empty.
+  repeated LanguageScore languages = 4;
+  // Zero-based source channel the window was decoded from; only set under
+  // CHANNEL_MODE_PER_CHANNEL.
+  optional uint32 channel = 5;
+  // Id of the model that scored the window, e.g. "voxlingua107-ecapa".
+  string model = 6;
+}
+
+// One language of a spoken language model with its probability for a
+// window.
+message LanguageScore {
+  // Index of the language in the model's label set (0 to 106 for
+  // VoxLingua107). Stable for a model.
+  uint32 class_index = 1;
+  // The model's own code for the language, as its publisher wrote it:
+  // "en", "es", "zh". For VoxLingua107 these are mostly ISO 639-1 codes,
+  // with three-letter codes where there is no two-letter one ("ceb",
+  // "haw", "sco", "war") and two older spellings ("iw" for Hebrew, "jw"
+  // for Javanese). They are not rewritten, so they are not always the
+  // codes Segment.language uses.
+  string language = 2;
+  // The model's own name for the language, e.g. "English".
+  string name = 3;
+  // The model's probability that the window is in this language, in
+  // [0, 1]. The languages are exclusive: over all of a model's languages
+  // the probabilities of a window sum to 1.
+  float score = 4;
 }
 
 // The speaker embedding of one stretch of audio.
@@ -816,6 +906,43 @@ message TranscriptComplete {
   // What the stream's SpeakerEmbeddingWindow events add up to, only when
   // TranscribeOptions.speaker_embeddings was set.
   SpeakerEmbeddingSummary speaker_embedding_summary = 11;
+  // The spoken language over the whole media, only when
+  // TranscribeOptions.language_id was set.
+  LanguageIdSummary language_id_summary = 12;
+}
+
+// The spoken language of a whole media, from its LanguageIdWindow events
+// (every channel under CHANNEL_MODE_PER_CHANNEL).
+message LanguageIdSummary {
+  // Id of the model that scored the windows, e.g. "voxlingua107-ecapa".
+  string model = 1;
+  // Number of LanguageIdWindow events the stream carried.
+  uint32 window_count = 2;
+  // Audio the windows were cut from, in milliseconds, summed over
+  // channels. Overlapping windows do not count their overlap twice.
+  uint64 scored_duration_ms = 3;
+  // Every language reported in at least one window, highest mean_score
+  // first. The first entry is the media's most likely language by this
+  // model. Empty when there was no audio.
+  repeated LanguageSummary languages = 4;
+}
+
+// One language of a spoken language model over the whole media.
+message LanguageSummary {
+  // Index of the language in the model's label set.
+  uint32 class_index = 1;
+  // The model's own code for the language (see LanguageScore.language).
+  string language = 2;
+  // The model's own name for the language.
+  string name = 3;
+  // The language's probability averaged over every window, each window
+  // counting the same, in [0, 1]. Counts the windows that did not report
+  // the language too.
+  float mean_score = 4;
+  // Highest probability the language reached in any window, in [0, 1].
+  float max_score = 5;
+  // Number of windows in which this was the most probable language.
+  uint32 top_window_count = 6;
 }
 
 // The speaker embeddings of a whole media: how many SpeakerEmbeddingWindow
@@ -966,6 +1093,8 @@ enum AudioModelTask {
   AUDIO_MODEL_TASK_EVENT_TAGS = 1;
   // A speaker embedding per window (SpeakerEmbeddingWindow).
   AUDIO_MODEL_TASK_SPEAKER_EMBEDDING = 2;
+  // The spoken language per window (LanguageIdWindow).
+  AUDIO_MODEL_TASK_LANGUAGE_ID = 3;
 }
 
 // One audio model the server loaded: what it is, where it runs, what it

@@ -23,3 +23,6 @@ fetch ggml-parakeet-tdt-0.6b-v3-q8_0.bin https://huggingface.co/ggml-org/parakee
 # The speaker embedding tests run SpeechBrain's ECAPA-TDNN (Apache-2.0),
 # under the same terms.
 "$(dirname "$0")/fetch-audio-models.sh" --accept-license ecapa-voxceleb "$destination"
+# And the spoken language tests run SpeechBrain's VoxLingua107 ECAPA
+# (Apache-2.0).
+"$(dirname "$0")/fetch-audio-models.sh" --accept-license voxlingua107-ecapa "$destination"

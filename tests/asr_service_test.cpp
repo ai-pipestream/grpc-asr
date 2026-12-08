@@ -85,6 +85,7 @@ struct StreamResult {
     ai::pipestream::document::v1::Document document;
     std::vector<asrv1::AudioEventWindow> audio_events;
     std::vector<asrv1::SpeakerEmbeddingWindow> speaker_embeddings;
+    std::vector<asrv1::LanguageIdWindow> language_ids;
     // Set when a final segment was received before the upload finished —
     // the wire-level proof the server is not batching.
     bool final_before_upload_done = false;
@@ -130,6 +131,9 @@ void consume_event(StreamResult& result, const asrv1::TranscribeResponse& respon
             break;
         case asrv1::TranscribeResponse::kSpeakerEmbedding:
             result.speaker_embeddings.push_back(response.speaker_embedding());
+            break;
+        case asrv1::TranscribeResponse::kLanguageId:
+            result.language_ids.push_back(response.language_id());
             break;
         default:
             break;
@@ -2503,6 +2507,485 @@ bool verify_speaker_embeddings(const std::shared_ptr<grpc::Channel>& channel, as
     return true;
 }
 
+// Spoken language identification on the Transcribe stream
+// (TranscribeOptions.language_id), under the same rules again: the refusals
+// need no model, and the language cases run the published
+// voxlingua107-ecapa from <models_dir>/audio/voxlingua107-ecapa. `spanish`
+// is a recording in Spanish, or empty when the suite was given none.
+// Returns false when the language cases did not run.
+bool verify_language_id(const std::shared_ptr<grpc::Channel>& channel, asr::Config config,
+                        asr::engine::ModelPool& pool, const std::string& jfk,
+                        const std::string& spanish, uint16_t metrics_port) {
+    // The suite's main server loaded no audio model.
+    asrv1::TranscribeOptions heard = options_for("tiny.en");
+    heard.mutable_language_id();
+    StreamResult result = transcribe(channel, heard, jfk);
+    require(result.status.error_code() == grpc::StatusCode::FAILED_PRECONDITION &&
+                result.status.error_message().find("GRPC_ASR_LANGUAGE_ID_MODELS") !=
+                    std::string::npos,
+            "language_id on a server without a model is FAILED_PRECONDITION, got " +
+                result.status.error_message());
+    require(result.finals.empty() && result.language_ids.empty() && !result.got_complete,
+            "a refused request for the spoken language is not answered with a transcript");
+    {
+        asrv1::TranscribeOptions remote = heard;
+        remote.mutable_remote()->set_url("http://localhost:8000/v1/audio/transcriptions");
+        result = transcribe(channel, remote, jfk);
+        require(result.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+                    result.status.error_message().find("language_id cannot be combined with "
+                                                       "remote") != std::string::npos,
+                "language_id with remote is INVALID_ARGUMENT, got " +
+                    result.status.error_message());
+    }
+
+    // Startup refusals. Each is a server that does not start.
+    const auto startup_error = [&](const asr::Config& bad) {
+        try {
+            asr::engine::AudioModels models(bad, pool);
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+        return std::string();
+    };
+    const std::string id = "voxlingua107-ecapa";
+    const std::filesystem::path work = std::filesystem::temp_directory_path() /
+                                       ("grpc-asr-language-id-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(work / "audio" / id);
+    asr::Config bad = config;
+    bad.models_dir = work.string();
+    bad.language_id_models = {"voxlingua-huge"};
+    std::string message = startup_error(bad);
+    require(message.starts_with("GRPC_ASR_LANGUAGE_ID_MODELS") &&
+                message.find("'voxlingua-huge' is not a language identification model") !=
+                    std::string::npos &&
+                message.find("(known: voxlingua107-ecapa)") != std::string::npos,
+            "an unknown language model id stops startup and lists the known ids: " + message);
+    // A model of another task is not a language identification model, even
+    // one with the same encoder.
+    bad.language_id_models = {"ecapa-voxceleb"};
+    message = startup_error(bad);
+    require(message.find("'ecapa-voxceleb' is not a language identification model") !=
+                std::string::npos,
+            "a speaker model named as a language model stops startup: " + message);
+    bad.language_id_models = {id};
+    message = startup_error(bad);
+    require(message.find("has no file at") != std::string::npos &&
+                message.find("embedding_model.ckpt") != std::string::npos &&
+                message.find("scripts/fetch-audio-models.sh voxlingua107-ecapa") !=
+                    std::string::npos &&
+                message.find("Apache-2.0") != std::string::npos,
+            "missing weights stop startup and name the download script and licence: " + message);
+
+    const asr::engine::AudioModelCatalogEntry* pin = asr::engine::find_audio_model(id);
+    require(pin != nullptr, "voxlingua107-ecapa is in the catalogue");
+    const std::filesystem::path provisioned = asr::engine::audio_model_dir(config.models_dir, id);
+    if (!std::filesystem::exists(provisioned / "embedding_model.ckpt")) {
+        std::filesystem::remove_all(work);
+        return false;
+    }
+    // The model is three files, and each is held to its pin: the encoder
+    // alone does not start a server.
+    std::filesystem::create_symlink(provisioned / "embedding_model.ckpt",
+                                    work / "audio" / id / "embedding_model.ckpt");
+    message = startup_error(bad);
+    require(message.find("has no file at") != std::string::npos &&
+                message.find("label_encoder.txt") != std::string::npos,
+            "an encoder without its label file stops startup: " + message);
+    std::filesystem::create_symlink(provisioned / "label_encoder.txt",
+                                    work / "audio" / id / "label_encoder.txt");
+    message = startup_error(bad);
+    require(message.find("has no file at") != std::string::npos &&
+                message.find("classifier.ckpt") != std::string::npos,
+            "an encoder without its classifier stops startup: " + message);
+    {
+        std::ofstream(work / "audio" / id / "classifier.ckpt") << "not the classifier";
+    }
+    message = startup_error(bad);
+    std::filesystem::remove_all(work);
+    require(message.find("classifier.ckpt is not the file this build pins") != std::string::npos,
+            "a classifier that is not the pinned bytes stops startup: " + message);
+
+    // The other two models ride along when they are provisioned, to show
+    // the three hear the same stream.
+    const bool with_others =
+        std::filesystem::exists(asr::engine::audio_model_dir(config.models_dir, "ced-tiny") +
+                                "/model.safetensors") &&
+        std::filesystem::exists(asr::engine::audio_model_dir(config.models_dir, "ecapa-voxceleb") +
+                                "/embedding_model.ckpt");
+
+    config.language_id_models = {id};
+    if (with_others) {
+        config.audio_event_models = {"ced-tiny"};
+        config.speaker_embedding_models = {"ecapa-voxceleb"};
+    }
+    asr::engine::AudioModels audio_models(config, pool);
+    asr::AsrServiceImpl service(config, pool, audio_models);
+    int port = 0;
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&service);
+    auto server = builder.BuildAndStart();
+    require(server != nullptr, "language identification server started");
+    auto listening = grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
+                                         grpc::InsecureChannelCredentials());
+
+    const auto windows_before = scrape_metric_value(http_get_metrics(metrics_port),
+                                                    "grpc_asr_language_id_windows_total");
+    require(windows_before.has_value(), "grpc_asr_language_id_windows_total is exported");
+
+    // The transcript is what it is without the second reading, which rides
+    // along and changes nothing the speech model says.
+    const StreamResult plain = transcribe(listening, options_for("tiny.en"), jfk);
+    require(plain.status.ok() && plain.language_ids.empty() &&
+                !plain.complete.has_language_id_summary(),
+            "no language windows and no summary unless language_id was set");
+    result = transcribe(listening, heard, jfk);
+    require(result.status.ok(), "wav with language_id transcribes OK: " +
+                                    result.status.error_message());
+    require(final_text(result) == final_text(plain) &&
+                result.complete.language() == plain.complete.language() &&
+                result.finals.size() == plain.finals.size() &&
+                result.finals[0].language() == plain.finals[0].language(),
+            "language_id changes neither the transcript nor the language it was decoded in");
+    require(result.got_complete && result.complete_last,
+            "every language window arrives before the trailer");
+    require(result.audio_events.empty() && result.speaker_embeddings.empty(),
+            "the other audio models stay silent unless they were asked for");
+
+    // jfk.wav is 11 s: three full 3 s windows, and a fourth that ends with
+    // the audio and starts 3 s before.
+    require(result.language_ids.size() == 4,
+            "11 s are four windows, got " + std::to_string(result.language_ids.size()));
+    const uint64_t starts[] = {0, 3000, 6000, 8000};
+    double english_sum = 0.0;
+    float english_max = 0.0f;
+    for (size_t i = 0; i < 4; i++) {
+        const asrv1::LanguageIdWindow& window = result.language_ids[i];
+        require(window.index() == i && window.start_ms() == starts[i] &&
+                    window.end_ms() == starts[i] + 3000,
+                "window " + std::to_string(i) + " covers " + std::to_string(window.start_ms()) +
+                    " to " + std::to_string(window.end_ms()) + " ms");
+        require(window.model() == id && !window.has_channel() && window.languages_size() == 5,
+                "a mixdown window of the five most probable languages names its model");
+        double total = 0.0;
+        for (int k = 0; k < window.languages_size(); k++) {
+            const asrv1::LanguageScore& language = window.languages(k);
+            require(language.class_index() < 107 && !language.language().empty() &&
+                        !language.name().empty() && language.score() > 0.0f &&
+                        language.score() <= 1.0f,
+                    "a language carries its index, code, name and a probability");
+            require(k == 0 || window.languages(k - 1).score() >= language.score(),
+                    "the languages are ordered, most probable first");
+            total += static_cast<double>(language.score());
+        }
+        require(total <= 1.0 + 1e-5, "five probabilities of one window sum to at most 1");
+        require(window.languages(0).language() == "en" && window.languages(0).name() == "English" &&
+                    window.languages(0).class_index() == 20,
+                "window " + std::to_string(i) + " of an English speech is English first, got " +
+                    window.languages(0).language());
+        english_sum += static_cast<double>(window.languages(0).score());
+        english_max = std::max(english_max, window.languages(0).score());
+    }
+    // The reference's probabilities for the same samples (SpeechBrain's
+    // modules with the published weights): the first window, a window the
+    // model is unsure about, and the last.
+    // A copy: `result` is reused by the cases below.
+    const asrv1::LanguageIdWindow first = result.language_ids[0];
+    require(std::abs(first.languages(0).score() - 0.750615f) < 0.01f &&
+                first.languages(1).language() == "la" &&
+                std::abs(first.languages(1).score() - 0.093651f) < 0.01f,
+            "the first window is the reference's: en " +
+                std::to_string(first.languages(0).score()) + ", then " +
+                first.languages(1).language() + " " + std::to_string(first.languages(1).score()));
+    require(std::abs(result.language_ids[1].languages(0).score() - 0.252116f) < 0.01f &&
+                result.language_ids[1].languages(1).language() == "ro" &&
+                std::abs(result.language_ids[1].languages(1).score() - 0.236114f) < 0.01f,
+            "the second window is the reference's, English barely ahead of Romanian");
+    require(std::abs(result.language_ids[3].languages(0).score() - 0.809664f) < 0.01f,
+            "the last window is the reference's: en " +
+                std::to_string(result.language_ids[3].languages(0).score()));
+
+    const asrv1::LanguageIdSummary summary = result.complete.language_id_summary();
+    require(result.complete.has_language_id_summary() && summary.model() == id &&
+                summary.window_count() == 4 && summary.scored_duration_ms() == 11000,
+            "the trailer's summary states the model, the windows and the audio");
+    require(summary.languages_size() >= 5 && summary.languages(0).language() == "en" &&
+                summary.languages(0).name() == "English" &&
+                summary.languages(0).class_index() == 20 &&
+                summary.languages(0).top_window_count() == 4,
+            "the summary names English first, the leader of all four windows");
+    require(std::abs(static_cast<double>(summary.languages(0).mean_score()) - english_sum / 4.0) <
+                    1e-5 &&
+                summary.languages(0).max_score() == english_max,
+            "English's mean and highest probability are those of its four windows");
+    for (int k = 1; k < summary.languages_size(); k++) {
+        require(summary.languages(k - 1).mean_score() >= summary.languages(k).mean_score() &&
+                    summary.languages(k).top_window_count() == 0,
+                "the other languages follow by mean and led no window");
+    }
+
+    // Options: a named model and the most probable language alone.
+    asrv1::TranscribeOptions options = heard;
+    options.mutable_language_id()->set_model(id);
+    options.mutable_language_id()->set_top_k(1);
+    result = transcribe(listening, options, jfk);
+    require(result.status.ok() && result.language_ids.size() == 4,
+            "top_k 1: " + result.status.error_message());
+    for (size_t i = 0; i < 4; i++) {
+        require(result.language_ids[i].languages_size() == 1 &&
+                    result.language_ids[i].languages(0).language() == "en",
+                "top_k 1 reports the most probable language alone");
+    }
+    require(result.language_ids[0].languages(0).SerializeAsString() ==
+                first.languages(0).SerializeAsString(),
+            "top_k changes how many languages are reported, not their probabilities");
+    require(result.complete.language_id_summary().languages_size() == 1 &&
+                result.complete.language_id_summary().languages(0).mean_score() ==
+                    summary.languages(0).mean_score(),
+            "with top_k 1 the summary lists the languages that led a window, with the same mean");
+    // Every language: the probabilities of a window sum to 1.
+    options.mutable_language_id()->set_top_k(107);
+    result = transcribe(listening, options, jfk);
+    require(result.status.ok() && result.language_ids.size() == 4 &&
+                result.language_ids[2].languages_size() == 107,
+            "top_k 107 reports every language: " + result.status.error_message());
+    {
+        double total = 0.0;
+        for (const asrv1::LanguageScore& language : result.language_ids[2].languages()) {
+            total += static_cast<double>(language.score());
+        }
+        require(std::abs(total - 1.0) < 1e-4,
+                "the probabilities of every language sum to 1, got " + std::to_string(total));
+        double means = 0.0;
+        for (const asrv1::LanguageSummary& language :
+             result.complete.language_id_summary().languages()) {
+            means += static_cast<double>(language.mean_score());
+        }
+        require(result.complete.language_id_summary().languages_size() == 107 &&
+                    std::abs(means - 1.0) < 1e-4,
+                "and so do the summary's means");
+    }
+
+    // Bad options are refused before any media is read.
+    const auto refused = [&](asrv1::TranscribeOptions bad_options, const std::string& word) {
+        const StreamResult rejected = transcribe(listening, bad_options, jfk);
+        require(rejected.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+                    rejected.status.error_message().find(word) != std::string::npos,
+                word + " is INVALID_ARGUMENT, got " + rejected.status.error_message());
+        require(!rejected.got_media_info, "refused before the media is read");
+    };
+    options = heard;
+    options.mutable_language_id()->set_model("voxlingua-other");
+    refused(options, "'voxlingua-other' is not loaded (loaded: voxlingua107-ecapa)");
+    options = heard;
+    options.mutable_language_id()->set_top_k(108);
+    refused(options, "top_k 108 is more than the model's 107 languages");
+
+    // Per channel: each channel is heard on its own, and says which it is.
+    // Channel 0 is the speech.
+    options = heard;
+    options.set_channel_mode(asrv1::CHANNEL_MODE_PER_CHANNEL);
+    result = transcribe(listening, options, make_stereo_jfk_ch0_wav(jfk));
+    require(result.status.ok(),
+            "stereo per channel with language_id: " + result.status.error_message());
+    require(result.language_ids.size() == 8,
+            "four windows for each of two channels, got " +
+                std::to_string(result.language_ids.size()));
+    int per_channel[2] = {0, 0};
+    for (const asrv1::LanguageIdWindow& window : result.language_ids) {
+        require(window.has_channel() && window.channel() < 2, "a per-channel window names it");
+        require(window.index() == static_cast<uint32_t>(per_channel[window.channel()]++),
+                "window indexes count per channel");
+        if (window.channel() == 0 && window.index() == 0) {
+            require(window.languages(0).language() == "en" &&
+                        std::abs(window.languages(0).score() - first.languages(0).score()) < 0.01f,
+                    "the spoken channel's first window is the speech");
+        }
+    }
+    require(result.complete.language_id_summary().window_count() == 8 &&
+                result.complete.language_id_summary().scored_duration_ms() == 22000,
+            "the summary adds the channels up");
+
+    // Media shorter than a window: one window as long as the media.
+    result = transcribe(listening, heard, make_wav(1.25, 440.0));
+    require(result.status.ok() && result.language_ids.size() == 1 &&
+                result.language_ids[0].start_ms() == 0 &&
+                result.language_ids[0].end_ms() == 1250 &&
+                result.language_ids[0].languages_size() == 5,
+            "1.25 s of audio is one window of 1.25 s: " + result.status.error_message());
+
+    // The windows are live: the first leaves while the client still holds
+    // the end of the media, not after the whole upload was read.
+    {
+        const std::string tone = make_wav(30.0, 440.0);
+        auto stub = asrv1::AsrService::NewStub(listening);
+        grpc::ClientContext context;
+        auto stream = stub->Transcribe(&context);
+        asrv1::TranscribeRequest request;
+        *request.mutable_options() = heard;
+        stream->Write(request);
+        const size_t send_now = tone.size() - kChunk;
+        for (size_t offset = 0; offset < send_now; offset += kChunk) {
+            request.Clear();
+            request.mutable_chunk()->set_data(
+                tone.substr(offset, std::min(kChunk, send_now - offset)));
+            require(stream->Write(request), "the upload is accepted");
+        }
+        asrv1::TranscribeResponse response;
+        bool window_during_upload = false;
+        size_t windows = 0;
+        while (!window_during_upload && stream->Read(&response)) {
+            if (response.event_case() == asrv1::TranscribeResponse::kLanguageId) {
+                window_during_upload = true;
+                windows++;
+                require(response.language_id().index() == 0 &&
+                            response.language_id().end_ms() == 3000,
+                        "the first window covers the first 3 s");
+            }
+        }
+        require(window_during_upload,
+                "a language window arrives while the client still holds the last media chunk");
+        request.Clear();
+        request.mutable_chunk()->set_data(tone.substr(send_now));
+        stream->Write(request);
+        stream->WritesDone();
+        bool complete = false;
+        while (stream->Read(&response)) {
+            if (response.event_case() == asrv1::TranscribeResponse::kLanguageId) {
+                require(!complete, "no language window after the trailer");
+                windows++;
+            } else if (response.event_case() == asrv1::TranscribeResponse::kComplete) {
+                complete = true;
+                require(response.complete().language_id_summary().window_count() == 10 &&
+                            response.complete().language_id_summary().scored_duration_ms() ==
+                                30000,
+                        "30 s are ten windows");
+            }
+        }
+        const grpc::Status status = stream->Finish();
+        require(status.ok() && complete && windows == 10,
+                "the live stream with language windows completes: " + status.error_message());
+    }
+
+    // A folded document is the same document: the second reading stays on
+    // the typed stream and is not written over the transcript's language.
+    {
+        asrv1::TranscribeOptions folded = options_for("tiny.en");
+        folded.set_emit_document(true);
+        const StreamResult without = transcribe(listening, folded, jfk);
+        folded.mutable_language_id();
+        result = transcribe(listening, folded, jfk);
+        require(result.status.ok() && without.status.ok() && result.documents == 1 &&
+                    result.language_ids.size() == 4,
+                "emit_document and language_id together: " + result.status.error_message());
+        require(result.document.SerializeAsString() == without.document.SerializeAsString(),
+                "the Document is the one a request without language_id gets");
+    }
+
+    // A recording in Spanish, from a telephone line (8 kHz, upsampled by the
+    // decoder). Sound alone does not settle it: single windows go to
+    // Galician, Catalan or Spanish, and so does the mean, in an order that
+    // depends on the resampler. What holds is the family: the three most
+    // likely languages of the summary are those three, well ahead of
+    // anything else. The speech model here is English-only and keeps saying
+    // "en"; the two readings are independent.
+    size_t spanish_windows = 0;
+    if (!spanish.empty()) {
+        result = transcribe(listening, heard, spanish);
+        require(result.status.ok() && !result.language_ids.empty(),
+                "a Spanish recording with language_id: " + result.status.error_message());
+        spanish_windows = result.language_ids.size();
+        const asrv1::LanguageIdSummary spoken = result.complete.language_id_summary();
+        require(spoken.window_count() == spanish_windows && spoken.languages_size() >= 3,
+                "the summary of a Spanish recording counts its windows");
+        std::string leaders;
+        float together = 0.0f;
+        for (int k = 0; k < 3; k++) {
+            leaders += (k == 0 ? "" : " ") + spoken.languages(k).language();
+            together += spoken.languages(k).mean_score();
+        }
+        for (const char* code : {"es", "gl", "ca"}) {
+            require((" " + leaders + " ").find(std::string(" ") + code + " ") != std::string::npos,
+                    "Spanish, Galician and Catalan lead the summary of a Spanish telephone "
+                    "recording, got " + leaders);
+        }
+        require(together > 0.6f,
+                "and hold most of the probability between them, got " + std::to_string(together));
+        require(result.complete.language() == "en",
+                "the English-only speech model's own language is untouched: " +
+                    result.complete.language());
+    }
+
+    // All three audio models on one stream: each hears the whole audio.
+    size_t together = 0;
+    if (with_others) {
+        options = heard;
+        options.mutable_audio_events();
+        options.mutable_speaker_embeddings();
+        result = transcribe(listening, options, jfk);
+        require(result.status.ok() && result.audio_events.size() == 2 &&
+                    result.speaker_embeddings.size() == 4 && result.language_ids.size() == 4 &&
+                    result.complete_last,
+                "audio_events, speaker_embeddings and language_id together: " +
+                    result.status.error_message());
+        require(result.language_ids[0].SerializeAsString() == first.SerializeAsString() &&
+                    result.audio_events[0].tags(0).label() == "Speech" &&
+                    result.speaker_embeddings[0].values_size() == 192 &&
+                    final_text(result) == final_text(plain),
+                "the three models do not disturb each other or the transcript");
+        require(result.complete.audio_event_summary().window_count() == 2 &&
+                    result.complete.speaker_embedding_summary().window_count() == 4 &&
+                    result.complete.language_id_summary().window_count() == 4,
+                "the trailer carries all three summaries");
+        together = 4;
+    }
+
+    // GetServiceInfo: the model, where it runs, and what it is licensed as.
+    {
+        auto stub = asrv1::AsrService::NewStub(listening);
+        grpc::ClientContext context;
+        asrv1::GetServiceInfoResponse info;
+        require(stub->GetServiceInfo(&context, {}, &info).ok() &&
+                    info.audio_models_size() == (with_others ? 3 : 1),
+                "GetServiceInfo lists the audio models");
+        const asrv1::AudioModelInfo& model = info.audio_models(info.audio_models_size() - 1);
+        require(model.id() == id && model.task() == asrv1::AUDIO_MODEL_TASK_LANGUAGE_ID &&
+                    model.class_count() == 107 && model.window_ms() == 3000 &&
+                    model.embedding_dimensions() == 0,
+                "id, task, languages and window");
+        require(model.device() == "CPU",
+                "the cpu backend's language model is on the CPU: " + model.device());
+        require(model.compute_nodes() > 0 &&
+                    model.compute_nodes_on_device() == model.compute_nodes(),
+                "every compute node is on the device");
+        require(model.weights_bytes() > 80'000'000 && model.compute_bytes() > 0,
+                "memory is reported");
+        require(model.license() == "Apache-2.0" && !model.non_commercial() &&
+                    model.source_url() == pin->source_url() &&
+                    model.weights_sha256() == pin->weights_sha256,
+                "licence, origin and hash are the pinned ones");
+    }
+
+    const std::string metrics = http_get_metrics(metrics_port);
+    const auto windows_after = scrape_metric_value(metrics, "grpc_asr_language_id_windows_total");
+    const auto off_device =
+        scrape_metric_value(metrics, "grpc_asr_audio_model_off_device_nodes_total");
+    const auto seconds =
+        scrape_metric_value(metrics, "grpc_asr_language_id_inference_seconds_total");
+    const double expected_windows =
+        4 + 4 + 4 + 8 + 1 + 10 + 4 + static_cast<double>(spanish_windows + together);
+    require(windows_after.has_value() && *windows_after == *windows_before + expected_windows,
+            "grpc_asr_language_id_windows_total counts every window: " +
+                std::to_string(*windows_after - *windows_before) + " of " +
+                std::to_string(expected_windows));
+    require(off_device.has_value() && *off_device == 0.0,
+            "grpc_asr_audio_model_off_device_nodes_total stays 0");
+    require(seconds.has_value() && *seconds > 0.0,
+            "grpc_asr_language_id_inference_seconds_total moves");
+    server->Shutdown();
+    return true;
+}
+
 void verify_service_info(const std::shared_ptr<grpc::Channel>& channel) {
     auto stub = asrv1::AsrService::NewStub(channel);
     grpc::ClientContext context;
@@ -2768,6 +3251,24 @@ int main() {
             }
             std::println(
                 "note: ecapa-voxceleb not provisioned; the speaker embedding cases were not run");
+        }
+        {
+            // A human recording in Spanish (streaming/tests/fixtures), when
+            // the suite names one and ffmpeg can decode its mu-law.
+            const char* es_sample = env_or_null("GRPC_ASR_TEST_ES_SAMPLE");
+            const std::string spanish =
+                es_sample == nullptr || !have_ffmpeg() ? std::string() : slurp(es_sample);
+            require(es_sample == nullptr || !have_ffmpeg() || !spanish.empty(),
+                    "no Spanish recording at $GRPC_ASR_TEST_ES_SAMPLE");
+            if (!verify_language_id(channel, config, pool, jfk, spanish, metrics.port())) {
+                const int missing = missing_model_input("no voxlingua107-ecapa weights under " +
+                                                        config.models_dir + "/audio");
+                if (missing != 77) {
+                    return missing;
+                }
+                std::println("note: voxlingua107-ecapa not provisioned; the language "
+                             "identification cases were not run");
+            }
         }
         if (have_ffmpeg()) {
             verify_video(channel, sample);
