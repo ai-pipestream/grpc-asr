@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "config.h"
+#include "ggml-backend.h"
 
 struct whisper_context;
 struct whisper_state;
@@ -104,6 +105,19 @@ class ModelPool {
     // on CPU".
     const std::string& placement() const { return placement_; }
 
+    // The ggml device the backend selects, which every graph of every model
+    // in this process must run on: the CUDA device under cuda, ggml's
+    // OpenVINO device under openvino in full mode. nullptr under cpu, and
+    // under openvino in encoder mode, which starts no ggml device.
+    ggml_backend_dev_t compute_device() const { return compute_device_; }
+    // That device for people: "CUDA0 (<card name>)", "OpenVINO GPU (<device
+    // name>)", or "CPU" when compute_device() is nullptr under cpu. Empty
+    // under openvino in encoder mode.
+    const std::string& compute_device_label() const { return compute_device_label_; }
+    // The setting that selected it, for error messages:
+    // "GRPC_ASR_BACKEND=cuda".
+    const std::string& compute_device_requirement() const { return compute_device_requirement_; }
+
     // Whisper compute nodes that ran outside the selected device since
     // startup finished (cuda and OpenVINO full mode; startup itself fails on
     // any). 0 is the only healthy value. Also exported as
@@ -124,6 +138,9 @@ class ModelPool {
     std::unique_ptr<PlacementRecorder> recorder_;
     std::string backend_;
     std::string placement_;
+    ggml_backend_dev_t compute_device_ = nullptr;
+    std::string compute_device_label_;
+    std::string compute_device_requirement_;
     bool warmed_up_ = false;
     uint64_t warmup_ms_ = 0;
     std::map<std::string, std::unique_ptr<Entry>> entries_;

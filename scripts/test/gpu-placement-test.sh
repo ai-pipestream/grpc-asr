@@ -33,7 +33,13 @@
 #      must read 0, and the server's own xe compute-engine cycles
 #      (drm-cycles-ccs in /proc/1/fdinfo) must have advanced during warmup,
 #      so a graph that quietly ran on CPU shows up as either a placement
-#      failure or an idle engine.
+#      failure or an idle engine;
+#   5. with GRPC_ASR_AUDIO_EVENT_MODELS set (e.g. "ced-base", downloaded into
+#      <models-dir>/audio/ with scripts/fetch-audio-models.sh), in the same
+#      two boots: each audio model must log that it loaded on
+#      "OpenVINO GPU (<the card's name>)" with every compute node on the
+#      device, its off-device counter must read 0, and the two boots must
+#      agree.
 set -euo pipefail
 image=${1:?openvino image}
 models=${2:?models dir}
@@ -65,6 +71,8 @@ base_env=(-e GRPC_ASR_BACKEND=openvino -e GRPC_ASR_OPENVINO_MODE=full
           -e GRPC_ASR_OPENVINO_DEVICE=GPU -e GRPC_ASR_METRICS_ADDRESS=0.0.0.0:9464
           -e GRPC_ASR_OPENVINO_CACHE_DIR=/var/cache/openvino)
 [ -z "${GRPC_ASR_MODELS:-}" ] || base_env+=(-e "GRPC_ASR_MODELS=$GRPC_ASR_MODELS")
+[ -z "${GRPC_ASR_AUDIO_EVENT_MODELS:-}" ] ||
+  base_env+=(-e "GRPC_ASR_AUDIO_EVENT_MODELS=$GRPC_ASR_AUDIO_EVENT_MODELS")
 docker volume create "$cache" >/dev/null
 run_args=(--read-only --tmpfs /tmp -v "$models:/models:ro" -v "$cache:/var/cache/openvino")
 
@@ -162,6 +170,27 @@ boot_and_check() {
   grep -qx 'grpc_asr_whisper_off_device_nodes_total 0' "$work/metrics-$pass.prom" ||
     fail "boot $pass: grpc_asr_whisper_off_device_nodes_total is not 0"
 
+  # Audio models: on the same device, whole. The line without its warmup
+  # time is what the two boots are compared on.
+  : > "$work/audio-$pass.txt"
+  if [ -n "${GRPC_ASR_AUDIO_EVENT_MODELS:-}" ]; then
+    grep "^grpc-asr audio model " "$work/boot-$pass.log" || true
+    local model line
+    for model in ${GRPC_ASR_AUDIO_EVENT_MODELS//,/ }; do
+      line=$(grep "^grpc-asr audio model loaded: $model (.*) on OpenVINO GPU (" "$work/boot-$pass.log" || true)
+      [ -n "$line" ] || fail "boot $pass: audio model $model did not load on the OpenVINO GPU"
+      echo "$line" | awk '
+        {
+          counts = $0; sub(/.*compute nodes on the device: /, "", counts); sub(/;.*/, "", counts)
+          split(counts, frac, "/")
+          if (frac[1] != frac[2] || frac[2] + 0 <= 0) { print "not fully on the device: " $0; exit 1 }
+        }' || fail "boot $pass: audio model $model placement is not complete"
+      echo "${line%; warmup *}" >> "$work/audio-$pass.txt"
+    done
+    grep -qx 'grpc_asr_audio_model_off_device_nodes_total 0' "$work/metrics-$pass.prom" ||
+      fail "boot $pass: grpc_asr_audio_model_off_device_nodes_total is not 0"
+  fi
+
   local cycles
   cycles=$(ccs_cycles)
   echo "boot $pass: compute-engine cycles after warmup: $cycles"
@@ -174,4 +203,5 @@ boot_and_check() {
 boot_and_check 1
 boot_and_check 2
 cmp -s "$work/placement-1.txt" "$work/placement-2.txt" || fail "placement changed between boots"
+cmp -s "$work/audio-1.txt" "$work/audio-2.txt" || fail "audio model placement changed between boots"
 echo "gpu-placement: ok"

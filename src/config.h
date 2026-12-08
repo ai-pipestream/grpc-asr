@@ -40,6 +40,12 @@ struct Config {
     // discover every ggml-*.bin in models_dir. Each name must resolve to
     // an existing weight file or startup fails.
     std::vector<std::string> models;
+    // Audio event models to load beside Whisper ("ced-base", ...), from
+    // <models_dir>/audio/<id>/. Empty means none: sound event tagging is
+    // off and a request for it fails FAILED_PRECONDITION. Each id must be
+    // one this build knows and its files must be the pinned ones, or
+    // startup fails. The first id is the default model of a request.
+    std::vector<std::string> audio_event_models;
     // Concurrent transcriptions per model: whisper states created at
     // startup per loaded context.
     size_t concurrency = 2;

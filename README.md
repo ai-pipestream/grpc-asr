@@ -98,7 +98,7 @@ ARM and GPU results must be reported separately from CPU results.
 the first request message carries `TranscribeOptions` (`model`, `language`,
 `task`, `word_timestamps`, `emit_keyframes`, `keyframe_interval_seconds`,
 `emit_document`, `diarize`, `filename`, `window_seconds`, `decoding`,
-`channel_mode`, `remote`), the rest carry the encoded media as
+`channel_mode`, `remote`, `audio_events`), the rest carry the encoded media as
 `MediaChunk` messages. Response events arrive in order: `MediaInfo`
 (including `ContainerFamily`), then `PartialSegment` and `FinalSegment`
 events (finals replace partials by index), optional `Keyframe` PNGs, and a
@@ -124,6 +124,23 @@ out than the media states (`SHORTER_THAN_DECLARED`, with both lengths).
   before decoding). Segments carry zero-based `channel` and speaker labels
   `C1`, `C2`, ... (or `C1-S1`, `C2-S1`, ... when `diarize` is also set), and
   `TranscriptComplete.segment_count_by_channel` reports per-channel counts.
+- **Sound event tags (`TranscribeOptions.audio_events`):** tags what is
+  audible besides the words (speech, music, a dog, an alarm; the 527
+  AudioSet classes) with an audio model the server loaded, see
+  [Audio models](#audio-models). The decoded audio is cut into the model's
+  windows (10.12 s for CED) and each is scored as it is decoded, so
+  `AudioEventWindow` events (`start_ms`, `end_ms`, `tags` with
+  `class_index`, `label` and `score`, `channel` under
+  `CHANNEL_MODE_PER_CHANNEL`) arrive between the segments while the upload
+  is still in flight. `top_k` (default 10) and `min_score` (default 0.1)
+  bound what a window reports; a window nothing passed is still sent, so
+  the stream says which audio was scored. `TranscriptComplete` carries an
+  `AudioEventSummary`: per reported class its highest and mean score and
+  how long it was reported for. A server that loaded no audio model answers
+  `FAILED_PRECONDITION`, an unknown model or a bad option
+  `INVALID_ARGUMENT`, before any media is read: a request for tags is never
+  answered with a transcript that silently has none. Not combined with
+  `remote`, which decodes no audio here.
 - **Speaker diarization (`diarize`):** asks the decoder for speaker turns;
   mono/mixdown segments carry stream-local `speaker_id` (`S1`, `S2`, ...). A
   model without speaker-turn training never predicts a turn, so everything
@@ -199,6 +216,9 @@ there. The document schema is vendored verbatim from gRParse
 `GetServiceInfo` reports the build, backend, loaded models, caps,
 `min_window_seconds`, `max_window_seconds`, `warmed_up`, and `remote_enabled`,
 plus the `UiInfo` block the shared demo shell reads to build its tab bar.
+`audio_models` lists each loaded audio model with the device it runs on, the
+memory it holds there, how many of its compute nodes ran on that device at
+warmup, and its licence, origin and weights hash.
 Standard `grpc.health.v1.Health` and server reflection are registered.
 
 ### Supported containers and memory model
@@ -248,7 +268,11 @@ tests need provisioning and skip (exit 77) without it: `transcriber-test`
 and `asr-service-test` need `models/ggml-tiny.en.bin` (`curl -L -o
 models/ggml-tiny.en.bin
 https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin`),
-and the video cases need `ffmpeg` and `ffprobe` on PATH. The tests author
+and the video cases need `ffmpeg` and `ffprobe` on PATH.
+`audio-event-model-test` and the tagging cases of `asr-service-test` need
+the `ced-tiny` weights under `models/audio/ced-tiny`
+(`scripts/fetch-test-models.sh models` fetches every test model, pinned and
+sha256-checked). The tests author
 their fixtures with `GRPC_ASR_TEST_FIXTURE_FFMPEG` (default `ffmpeg`), which
 needs the libx264, libopus and libvorbis encoders; the image builds point it
 at a distribution ffmpeg and test the decode-only one they ship.
@@ -283,6 +307,7 @@ picks a subset, unset discovers all.
 | `GRPC_ASR_OPENVINO_CACHE_DIR` | `/tmp/grpc-asr-openvino-cache` | OpenVINO compiled-kernel cache directory; mount a persistent volume here to skip first-boot shader compilation across container restarts. In `full` mode the cached graphs include their weights: size the volume at twice the model files |
 | `GRPC_ASR_MODELS_DIR` | `/models` | read-only weight mount |
 | `GRPC_ASR_MODELS` | discover | comma list of model names to load |
+| `GRPC_ASR_AUDIO_EVENT_MODELS` | *(empty, off)* | comma list of audio event models to load beside Whisper (`ced-tiny`, `ced-mini`, `ced-small`, `ced-base`), on the same device; the first is the default of `TranscribeOptions.audio_events`. Their weights are never in the image: see [Audio models](#audio-models). An unknown id, a missing or unpinned file, or a model whose graph does not run whole on the device stops the boot |
 | `GRPC_ASR_CONCURRENCY` | `2` | whisper states per model (concurrent transcriptions) |
 | `GRPC_ASR_WARMUP` | `1` | run a 1 s digital-silence inference pass on every pooled whisper state before listening (`0` disables); warmup failures exit non-zero at startup. `0` is refused with `GRPC_ASR_BACKEND=cuda` and with `GRPC_ASR_OPENVINO_MODE=full`, whose placement checks run on this pass |
 | `GRPC_ASR_QUEUE_TIMEOUT_SECONDS` | `1800` | how long a stream waits for a free whisper state before `RESOURCE_EXHAUSTED`; `0` waits as long as the client does |
@@ -314,6 +339,11 @@ HTTP/1.1 listener serving Prometheus text exposition at `GET /metrics`:
   (`GRPC_ASR_BACKEND=cuda` and `GRPC_ASR_OPENVINO_MODE=full`). Startup fails
   on any; this counts what a later request shape might still move. Alert on
   anything above 0.
+- **Audio models:** `grpc_asr_audio_model_off_device_nodes_total` (the same
+  rule for the audio models' graphs; alert on anything above 0),
+  `grpc_asr_audio_event_windows_total` and
+  `grpc_asr_audio_event_inference_seconds_total` (windows scored and the
+  wall time they took).
 - **Active streams & resident media bytes:** `grpc_asr_streams_active`,
   `grpc_asr_upload_bytes_resident`, `grpc_asr_memfd_bytes_resident`.
 - **Latency, throughput & windowing:** `grpc_asr_first_segment_seconds{model,path}`
@@ -335,6 +365,64 @@ HTTP/1.1 listener serving Prometheus text exposition at `GET /metrics`:
   increase),
   `grpc_asr_audio_seconds_total{model}`, `grpc_asr_keyframes_total`,
   `process_resident_memory_bytes`, `process_cpu_seconds_total`.
+
+## Audio models
+
+Besides the transcript, the server can run small audio models over the same
+decoded audio. The first kind is sound event tagging
+(`TranscribeOptions.audio_events`), with the CED models:
+
+| Model | Parameters | Weights | Licence | Trained on |
+|---|---|---|---|---|
+| `ced-tiny` | 5.5 M | 22 MB | Apache-2.0 | AudioSet |
+| `ced-mini` | 9.6 M | 39 MB | Apache-2.0 | AudioSet |
+| `ced-small` | 22 M | 87 MB | Apache-2.0 | AudioSet |
+| `ced-base` | 86 M | 343 MB | Apache-2.0 | AudioSet |
+
+**Weights are never shipped.** No image, release or repository of grpc-asr
+contains the weights of an audio model, whatever their licence. The operator
+downloads them from the publisher, after reading the licence and answering
+OK:
+
+```bash
+scripts/fetch-audio-models.sh --list
+scripts/fetch-audio-models.sh ced-base ./models   # shows the licence, asks for OK
+GRPC_ASR_MODELS_DIR=./models GRPC_ASR_AUDIO_EVENT_MODELS=ced-base ./build/grpc-asr-server
+```
+
+The script downloads from a pinned revision of the publisher's Hugging Face
+repository into `<models-dir>/audio/<model>/` and keeps a file only when its
+SHA-256 is the pinned one. The server pins the same hashes
+(`src/engine/audio_model_catalog.cpp`; a test fails when the two lists
+differ) and loads nothing else, so the licence and origin it reports in its
+log and in `GetServiceInfo.audio_models` are statements about the bytes it
+runs. A model whose licence forbids commercial use is marked
+`non_commercial` there, in the script's prompt (`NON-COMMERCIAL USE ONLY`)
+and in the log, and needs its own acceptance flag; none of the models above
+is. `--accept-license` answers the prompt for unattended setups and is still
+the operator's acceptance.
+
+**Where they run.** On the device the backend selects, never anywhere else:
+the published safetensors weights are read as they are and the model runs as
+a ggml graph, like Whisper (`cuda`: ggml's CUDA backend on
+`GRPC_ASR_CUDA_DEVICE`; `openvino`: ggml's OpenVINO backend on
+`GRPC_ASR_OPENVINO_DEVICE`, which needs `GRPC_ASR_OPENVINO_MODE=full`;
+`cpu`: the explicit CPU backend). No ONNX Runtime. A warmup inference at
+startup must run every compute node of the transformer and the classifier
+on that device or the server does not start, and the log says what was
+loaded where:
+
+```text
+grpc-asr audio model loaded: ced-base (sound event tags, 527 classes) on CUDA0 (NVIDIA GeForce RTX 4080 SUPER); weights 327.5 MiB and working memory 4.7 MiB on the device; compute nodes on the device: 277/277; warmup 406ms
+```
+
+The log-mel front end (an FFT over the window) and the sigmoid over the 527
+outputs run on the CPU, as Whisper's mel front end does.
+`scripts/test/gpu-placement-cuda-test.sh` and
+`scripts/test/gpu-placement-test.sh` check all of this on a GPU host when
+`GRPC_ASR_AUDIO_EVENT_MODELS` is set, and
+`GRPC_ASR_TEST_AUDIO_DEVICE=cuda|openvino ctest -R audio-event-model-test`
+checks the scores on the device against a PyTorch reference.
 
 ## Docker
 
@@ -492,6 +580,11 @@ collector video and keyframe path also uses the executables. Each image says so 
 configure line and the source tarball under `/opt/ffmpeg/share/doc/ffmpeg`,
 and carries the details at `/usr/share/doc/grpc-asr/NOTICE` (this
 repository's [NOTICE](NOTICE)).
+
+Model weights are not part of grpc-asr: neither Whisper's nor an audio
+model's are in an image or in this repository. Audio model weights are
+downloaded by the operator from their publisher under the publisher's
+licence, see [Audio models](#audio-models).
 
 ## Remotes
 

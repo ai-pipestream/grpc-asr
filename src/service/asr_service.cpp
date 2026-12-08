@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stop_token>
@@ -14,6 +15,7 @@
 
 #include "cancellation.h"
 #include "document/document_fold.h"
+#include "engine/audio_event_tagger.h"
 #include "engine/docling_asr_options.h"
 #include "engine/remote_engine.h"
 #include "engine/remote_options.h"
@@ -214,6 +216,77 @@ struct PreparedCall {
     std::optional<engine::RemoteEndpointPolicy> remote_policy;
     size_t eff_min_window_seconds = 30;
     size_t chosen_window_seconds = 480;
+    // The audio event model of TranscribeOptions.audio_events, resolved and
+    // checked before any media is read; nullptr when tagging was not asked
+    // for.
+    engine::AudioEventModel* audio_event_model = nullptr;
+    engine::AudioEventSettings audio_event_settings;
+};
+
+// Sound event tagging for one stream: taps the PCM each transcription pulls,
+// so the audio is decoded once and tagged as it goes by, and the windows
+// leave on the stream between the segments. One tagger per channel; under
+// CHANNEL_MODE_PER_CHANNEL the channels are tapped from their own threads.
+class AudioEventRun {
+  public:
+    AudioEventRun(const PreparedCall& call, LockedWriter& writer)
+        : model_(call.audio_event_model),
+          settings_(call.audio_event_settings),
+          writer_(writer) {}
+
+    // `read` itself when tagging is off; otherwise a reader that hands on
+    // exactly what `read` returns and feeds the same samples to a tagger.
+    engine::Transcriber::PcmRead tap(engine::Transcriber::PcmRead read,
+                                     std::optional<uint32_t> channel) {
+        if (model_ == nullptr) {
+            return read;
+        }
+        engine::AudioEventTagger* tagger = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            taggers_.push_back(std::make_unique<engine::AudioEventTagger>(
+                *model_, settings_, channel, [this](const asrv1::AudioEventWindow& window) {
+                    asrv1::TranscribeResponse response;
+                    *response.mutable_audio_events() = window;
+                    return writer_.write(response);
+                }));
+            tagger = taggers_.back().get();
+        }
+        return [read = std::move(read), tagger](float* out, size_t max_samples) {
+            const size_t got = read(out, max_samples);
+            if (got > 0) {
+                tagger->feed({out, got});
+            }
+            return got;
+        };
+    }
+
+    // Every channel's audio has ended: tags what is left of each last
+    // window and writes the totals to the trailer. Returns false when the
+    // client went away while the last windows were written.
+    bool finish(asrv1::TranscriptComplete* complete) {
+        if (model_ == nullptr) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        engine::AudioEventTotals totals;
+        for (const std::unique_ptr<engine::AudioEventTagger>& tagger : taggers_) {
+            tagger->finish();
+            if (tagger->stopped()) {
+                return false;
+            }
+            totals.merge(tagger->totals());
+        }
+        totals.fill(*model_, complete->mutable_audio_event_summary());
+        return true;
+    }
+
+  private:
+    engine::AudioEventModel* model_;
+    engine::AudioEventSettings settings_;
+    LockedWriter& writer_;
+    std::mutex mutex_;
+    std::vector<std::unique_ptr<engine::AudioEventTagger>> taggers_;
 };
 
 grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
@@ -254,6 +327,7 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                                        std::chrono::seconds(config_.queue_timeout_seconds));
     };
     auto gone = [&] { return upload.is_aborted() || stop.stop_requested(); };
+    AudioEventRun audio_events(call, writer);
     const grpc::Status cancelled{grpc::StatusCode::CANCELLED,
                                  "the stream went away mid-transcription"};
 
@@ -394,7 +468,11 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                 engine::ModelPool::Lease lease = acquire_state(stop);
                 result = engine::Transcriber::run(
                     lease.context(), lease.state(), base_engine_options,
-                    [&](float* out, size_t max_samples) { return decoder.read(out, max_samples); },
+                    audio_events.tap(
+                        [&](float* out, size_t max_samples) {
+                            return decoder.read(out, max_samples);
+                        },
+                        std::nullopt),
                     segment_sink, stop,
                     [&](std::chrono::milliseconds timeout) {
                         return decoder.wait_for_input(timeout);
@@ -464,15 +542,17 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                                 std::vector<float> interleaved;
                                 ch_results[ch] = engine::Transcriber::run(
                                     lease.context(), lease.state(), ch_opts,
-                                    [&](float* out, size_t max_samples) -> size_t {
-                                        interleaved.resize(max_samples * channels);
-                                        const size_t frames =
-                                            ch_decoder.read_frames(interleaved.data(), max_samples);
-                                        for (size_t f = 0; f < frames; ++f) {
-                                            out[f] = interleaved[f * channels + ch];
-                                        }
-                                        return frames;
-                                    },
+                                    audio_events.tap(
+                                        [&](float* out, size_t max_samples) -> size_t {
+                                            interleaved.resize(max_samples * channels);
+                                            const size_t frames = ch_decoder.read_frames(
+                                                interleaved.data(), max_samples);
+                                            for (size_t f = 0; f < frames; ++f) {
+                                                out[f] = interleaved[f * channels + ch];
+                                            }
+                                            return frames;
+                                        },
+                                        ch),
                                     segment_sink, token,
                                     [&](std::chrono::milliseconds timeout) {
                                         return ch_decoder.wait_for_input(timeout);
@@ -554,9 +634,11 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                 try {
                     result = engine::Transcriber::run(
                         lease->context(), lease->state(), base_engine_options,
-                        [&](float* out, size_t max_samples) {
-                            return demux.read_audio(out, max_samples);
-                        },
+                        audio_events.tap(
+                            [&](float* out, size_t max_samples) {
+                                return demux.read_audio(out, max_samples);
+                            },
+                            std::nullopt),
                         segment_sink, stop,
                         [&](std::chrono::milliseconds timeout) {
                             return demux.wait_for_audio(timeout, stop);
@@ -675,9 +757,11 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                     demux.open_audio(stop);
                     result = engine::Transcriber::run(
                         lease->context(), lease->state(), base_engine_options,
-                        [&](float* out, size_t max_samples) {
-                            return demux.read_audio(out, max_samples);
-                        },
+                        audio_events.tap(
+                            [&](float* out, size_t max_samples) {
+                                return demux.read_audio(out, max_samples);
+                            },
+                            std::nullopt),
                         segment_sink, stop);
                     lease.reset();
                     if (result.aborted) {
@@ -716,9 +800,11 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                                     ch_opts.channel = ch;
                                     ch_results[ch] = engine::Transcriber::run(
                                         lease->context(), lease->state(), ch_opts,
-                                        [&](float* out, size_t max_samples) {
-                                            return ch_demux.read_audio(out, max_samples);
-                                        },
+                                        audio_events.tap(
+                                            [&](float* out, size_t max_samples) {
+                                                return ch_demux.read_audio(out, max_samples);
+                                            },
+                                            ch),
                                         segment_sink, token);
                                     lease.reset();
                                     if (ch_results[ch].aborted) {
@@ -782,6 +868,12 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
 
         asrv1::TranscribeResponse trailer;
         asrv1::TranscriptComplete* complete = trailer.mutable_complete();
+        // The last, shorter window of each channel is tagged here, before
+        // the Document and the trailer: the audio has ended.
+        if (!audio_events.finish(complete)) {
+            telemetry->result = StreamEndResult::kCancelled;
+            return cancelled;
+        }
         complete->set_language(result.language);
         complete->set_duration_ms(result.duration_ms);
         complete->set_segment_count(result.final_segments);
@@ -878,8 +970,9 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
 
 }  // namespace
 
-AsrServiceImpl::AsrServiceImpl(const Config& config, engine::ModelPool& pool)
-    : config_(config), pool_(pool) {}
+AsrServiceImpl::AsrServiceImpl(const Config& config, engine::ModelPool& pool,
+                               const engine::AudioModels& audio_models)
+    : config_(config), pool_(pool), audio_models_(audio_models) {}
 
 grpc::Status AsrServiceImpl::Transcribe(
     grpc::ServerContext* context,
@@ -928,6 +1021,14 @@ grpc::Status AsrServiceImpl::Transcribe(
             : std::clamp<size_t>(options.window_seconds(), call.eff_min_window_seconds,
                                  eff_max_window);
 
+    if (options.has_remote() && options.has_audio_events()) {
+        // Refused before the endpoint is looked at: the request contradicts
+        // itself whatever the URL is.
+        return reject(StreamEndResult::kInvalidMedia,
+                      {grpc::StatusCode::INVALID_ARGUMENT,
+                       "TranscribeOptions.audio_events cannot be combined with remote: a "
+                       "remote transcription decodes no audio on this server to tag"});
+    }
     if (options.has_remote()) {
         if (grpc::Status status = engine::validate_remote_options(options.remote()); !status.ok()) {
             return reject(StreamEndResult::kInvalidMedia, std::move(status));
@@ -991,6 +1092,33 @@ grpc::Status AsrServiceImpl::Transcribe(
         }
         resolved.set_language(language);
         call.options = std::move(resolved);
+    }
+
+    if (options.has_audio_events()) {
+        // Checked like the Whisper model, before any media is read: a
+        // request for tags is answered with tags or with an error, never
+        // with a transcript that silently has none.
+        const std::string& wanted = options.audio_events().model();
+        call.audio_event_model = audio_models_.event_model(wanted);
+        if (call.audio_event_model == nullptr) {
+            if (audio_models_.event_model("") == nullptr) {
+                return reject(StreamEndResult::kInvalidMedia,
+                              {grpc::StatusCode::FAILED_PRECONDITION,
+                               "TranscribeOptions.audio_events: this server loaded no audio event "
+                               "model (GRPC_ASR_AUDIO_EVENT_MODELS is empty)"});
+            }
+            return reject(StreamEndResult::kInvalidMedia,
+                          {grpc::StatusCode::INVALID_ARGUMENT,
+                           "audio event model '" + wanted + "' is not loaded (loaded: " +
+                               audio_models_.event_model_ids() + ")"});
+        }
+        if (const auto problem = engine::parse_audio_event_options(
+                options.audio_events(), call.audio_event_model->labels().size(),
+                &call.audio_event_settings);
+            problem.has_value()) {
+            return reject(StreamEndResult::kInvalidMedia,
+                          {grpc::StatusCode::INVALID_ARGUMENT, *problem});
+        }
     }
 
     media::ByteStream upload;
@@ -1112,6 +1240,7 @@ grpc::Status AsrServiceImpl::GetServiceInfo(grpc::ServerContext* /*context*/,
     response->set_max_window_seconds(eff_max_window);
     response->set_warmed_up(pool_.warmed_up());
     response->set_remote_enabled(!config_.remote_allowed_hosts.empty());
+    audio_models_.describe(response);
     return grpc::Status::OK;
 }
 

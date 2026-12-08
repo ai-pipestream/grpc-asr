@@ -121,6 +121,12 @@ void AsrDocumentFold::consume(const asrv1::TranscribeResponse& event) {
             return on_keyframe(event.keyframe());
         case asrv1::TranscribeResponse::kComplete:
             return on_complete(event.complete());
+        case asrv1::TranscribeResponse::kAudioEvents:
+            // Sound event tags stay on the typed stream (AudioEventWindow
+            // and the trailer's AudioEventSummary): the vendored Document
+            // schema has no typed slot for them yet, and they are not
+            // squeezed into custom_fields or a text item to pretend it has.
+            return;
         case asrv1::TranscribeResponse::kPartialSegment:
         case asrv1::TranscribeResponse::kDocument:
         case asrv1::TranscribeResponse::EVENT_NOT_SET:

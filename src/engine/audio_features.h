@@ -1,0 +1,73 @@
+#pragma once
+
+#include <cstddef>
+#include <span>
+#include <vector>
+
+namespace asr::engine {
+
+// Settings of a log-mel spectrogram as torchaudio computes it
+// (transforms.MelSpectrogram followed by AmplitudeToDB), which is what the
+// audio models served here were trained on.
+struct LogMelConfig {
+    size_t sample_rate = 16000;
+    size_t n_fft = 512;       // also the window length; must be a power of two
+    size_t hop = 160;
+    size_t n_mels = 64;
+    double f_min = 0.0;
+    double f_max = 8000.0;
+    // AmplitudeToDB(top_db): values more than this below the loudest value
+    // of the clip are raised to that floor.
+    double top_db = 120.0;
+};
+
+// A log-mel spectrogram: n_mels rows of `frames` values each, in decibels.
+struct LogMel {
+    size_t n_mels = 0;
+    size_t frames = 0;
+    // Row-major: value(mel, frame) = data[mel * frames + frame].
+    std::vector<float> data;
+
+    float at(size_t mel, size_t frame) const { return data[mel * frames + frame]; }
+};
+
+// Computes log-mel spectrograms of mono PCM, matching torchaudio's defaults
+// for everything LogMelConfig does not name: a periodic Hann window, a
+// centered STFT with reflect padding, the power spectrum, HTK mel filters
+// without area normalization, and 10 * log10(max(power, 1e-10)).
+//
+// This runs on the CPU, like Whisper's own mel front end: it is signal
+// processing over a few thousand samples, not model inference.
+class LogMelFrontend {
+  public:
+    // Throws std::invalid_argument on a configuration that cannot be
+    // computed (n_fft not a power of two, no mel bands, f_max not above
+    // f_min or above the Nyquist frequency).
+    explicit LogMelFrontend(const LogMelConfig& config);
+
+    // 1 + samples / hop frames. `pcm` must hold more than n_fft / 2
+    // samples, the least a reflect-padded frame needs; fewer throws
+    // std::invalid_argument.
+    LogMel compute(std::span<const float> pcm) const;
+
+    const LogMelConfig& config() const { return config_; }
+
+    // Fewest samples compute() accepts.
+    size_t min_samples() const { return config_.n_fft / 2 + 1; }
+
+  private:
+    LogMelConfig config_;
+    std::vector<float> window_;
+    // n_mels sparse triangles over the n_fft / 2 + 1 frequency bins.
+    struct Filter {
+        size_t first_bin = 0;
+        std::vector<float> weights;
+    };
+    std::vector<Filter> filters_;
+    // Bit-reversal order and twiddle factors of the n_fft-point FFT.
+    std::vector<size_t> bit_reverse_;
+    std::vector<float> cos_;
+    std::vector<float> sin_;
+};
+
+}  // namespace asr::engine

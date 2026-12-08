@@ -34,6 +34,8 @@
 
 #include "config.h"
 #include "document/document_fold.h"
+#include "engine/audio_model_catalog.h"
+#include "engine/audio_models.h"
 #include "engine/model_pool.h"
 #include "fixture.h"
 #include "ggml-backend.h"
@@ -81,6 +83,7 @@ struct StreamResult {
     asrv1::TranscriptComplete complete;
     size_t documents = 0;
     ai::pipestream::document::v1::Document document;
+    std::vector<asrv1::AudioEventWindow> audio_events;
     // Set when a final segment was received before the upload finished —
     // the wire-level proof the server is not batching.
     bool final_before_upload_done = false;
@@ -120,6 +123,9 @@ void consume_event(StreamResult& result, const asrv1::TranscribeResponse& respon
         case asrv1::TranscribeResponse::kDocument:
             result.documents++;
             result.document = response.document();
+            break;
+        case asrv1::TranscribeResponse::kAudioEvents:
+            result.audio_events.push_back(response.audio_events());
             break;
         default:
             break;
@@ -802,7 +808,8 @@ void verify_queue_timeout(asr::Config config, asr::engine::ModelPool& pool,
     // seconds for a state, long enough to observe grpc_asr_queue_depth == 1
     // on /metrics while queued.
     config.queue_timeout_seconds = 2;
-    asr::AsrServiceImpl impatient(config, pool);
+    asr::engine::AudioModels impatient_audio(config, pool);
+    asr::AsrServiceImpl impatient(config, pool, impatient_audio);
     int port = 0;
     grpc::ServerBuilder builder;
     builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
@@ -1196,7 +1203,8 @@ void verify_error_matrix(const std::shared_ptr<grpc::Channel>& channel, asr::Con
     {
         asr::Config strict_cfg = base_config;
         strict_cfg.remote_allowed_hosts = {"allowed.example:8443"};
-        asr::AsrServiceImpl strict_svc(strict_cfg, pool);
+        asr::engine::AudioModels strict_svc_audio(strict_cfg, pool);
+        asr::AsrServiceImpl strict_svc(strict_cfg, pool, strict_svc_audio);
         int strict_port = 0;
         grpc::ServerBuilder sb;
         sb.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &strict_port);
@@ -1217,7 +1225,8 @@ void verify_error_matrix(const std::shared_ptr<grpc::Channel>& channel, asr::Con
     {
         asr::Config wildcard_cfg = base_config;
         wildcard_cfg.remote_allowed_hosts = {"*"};
-        asr::AsrServiceImpl wildcard_svc(wildcard_cfg, pool);
+        asr::engine::AudioModels wildcard_svc_audio(wildcard_cfg, pool);
+        asr::AsrServiceImpl wildcard_svc(wildcard_cfg, pool, wildcard_svc_audio);
         int wildcard_port = 0;
         grpc::ServerBuilder wb;
         wb.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &wildcard_port);
@@ -1302,7 +1311,8 @@ void verify_window_stall_and_clamping(asr::Config config, asr::engine::ModelPool
     config.window_seconds = 60;
     config.min_window_seconds = 10;
     config.window_stall_ms = 250;
-    asr::AsrServiceImpl service(config, pool);
+    asr::engine::AudioModels audio_models(config, pool);
+    asr::AsrServiceImpl service(config, pool, audio_models);
     int port = 0;
     grpc::ServerBuilder builder;
     builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
@@ -1464,7 +1474,8 @@ void verify_per_channel_stereo(const std::shared_ptr<grpc::Channel>& channel,
     base_config.threads = 2;
     base_config.warmup = false;
     asr::engine::ModelPool dual_pool(base_config);
-    asr::AsrServiceImpl dual_svc(base_config, dual_pool);
+    asr::engine::AudioModels dual_svc_audio(base_config, dual_pool);
+    asr::AsrServiceImpl dual_svc(base_config, dual_pool, dual_svc_audio);
     int dual_port = 0;
     grpc::ServerBuilder sb;
     sb.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &dual_port);
@@ -1507,7 +1518,8 @@ void verify_per_channel_stereo(const std::shared_ptr<grpc::Channel>& channel,
 void verify_byte_cap(asr::Config config, asr::engine::ModelPool& pool) {
     // A dedicated server whose cap is smaller than the upload.
     config.max_media_bytes = 4096;
-    asr::AsrServiceImpl service(config, pool);
+    asr::engine::AudioModels audio_models(config, pool);
+    asr::AsrServiceImpl service(config, pool, audio_models);
     int port = 0;
     grpc::ServerBuilder builder;
     builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
@@ -1804,6 +1816,316 @@ void verify_cancel_video(const std::shared_ptr<grpc::Channel>& channel,
             "the server serves the next stream after the cancel: " + next.status.error_message());
 }
 
+// Sound event tags on the Transcribe stream (TranscribeOptions.audio_events).
+//
+// The refusals need no audio model: a server that loaded none says so, and
+// AudioModels refuses ids it does not know and files that are not the
+// pinned ones. The tagging cases run the published ced-tiny, which
+// scripts/fetch-audio-models.sh puts under <models_dir>/audio/ced-tiny;
+// they are skipped when it is absent, or fail under
+// GRPC_ASR_TEST_REQUIRE_MODELS. Returns false when they did not run.
+bool verify_audio_events(const std::shared_ptr<grpc::Channel>& channel, asr::Config config,
+                         asr::engine::ModelPool& pool, const std::string& jfk,
+                         uint16_t metrics_port) {
+    // The suite's main server loaded no audio model.
+    asrv1::TranscribeOptions tagged = options_for("tiny.en");
+    tagged.mutable_audio_events();
+    StreamResult result = transcribe(channel, tagged, jfk);
+    require(result.status.error_code() == grpc::StatusCode::FAILED_PRECONDITION &&
+                result.status.error_message().find("GRPC_ASR_AUDIO_EVENT_MODELS") !=
+                    std::string::npos,
+            "audio_events on a server without an audio model is FAILED_PRECONDITION, got " +
+                result.status.error_message());
+    require(result.finals.empty() && result.audio_events.empty() && !result.got_complete,
+            "a refused request for tags is not answered with a transcript");
+    {
+        asrv1::TranscribeOptions remote = tagged;
+        remote.mutable_remote()->set_url("http://localhost:8000/v1/audio/transcriptions");
+        result = transcribe(channel, remote, jfk);
+        require(result.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+                    result.status.error_message().find("remote") != std::string::npos,
+                "audio_events with remote is INVALID_ARGUMENT, got " +
+                    result.status.error_message());
+    }
+    {
+        auto stub = asrv1::AsrService::NewStub(channel);
+        grpc::ClientContext context;
+        asrv1::GetServiceInfoResponse info;
+        require(stub->GetServiceInfo(&context, {}, &info).ok() && info.audio_models_size() == 0,
+                "a server without audio models reports none");
+    }
+
+    // Startup refusals. Each is a server that does not start.
+    const auto startup_error = [&](const asr::Config& bad) {
+        try {
+            asr::engine::AudioModels models(bad, pool);
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+        return std::string();
+    };
+    const std::filesystem::path work = std::filesystem::temp_directory_path() /
+                                       ("grpc-asr-audio-events-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(work / "audio" / "ced-tiny");
+    asr::Config bad = config;
+    bad.models_dir = work.string();
+    bad.audio_event_models = {"ced-huge"};
+    std::string message = startup_error(bad);
+    require(message.find("'ced-huge' is not an audio event model") != std::string::npos &&
+                message.find("ced-tiny") != std::string::npos,
+            "an unknown audio model id stops startup and lists the known ids: " + message);
+    bad.audio_event_models = {"ced-tiny"};
+    message = startup_error(bad);
+    require(message.find("has no file at") != std::string::npos &&
+                message.find("scripts/fetch-audio-models.sh ced-tiny") != std::string::npos &&
+                message.find("Apache-2.0") != std::string::npos,
+            "missing weights stop startup and name the download script and licence: " + message);
+    {
+        // A file by the right name that is not the pinned one.
+        std::ofstream(work / "audio" / "ced-tiny" / "model.safetensors") << "not the weights";
+        std::ofstream(work / "audio" / "ced-tiny" / "config.json") << "{}";
+    }
+    message = startup_error(bad);
+    std::filesystem::remove_all(work);
+    require(message.find("is not the file this build pins") != std::string::npos,
+            "weights that are not the pinned bytes stop startup: " + message);
+
+    const asr::engine::AudioModelCatalogEntry* pin = asr::engine::find_audio_model("ced-tiny");
+    require(pin != nullptr, "ced-tiny is in the catalogue");
+    const std::string model_dir = asr::engine::audio_model_dir(config.models_dir, "ced-tiny");
+    if (!std::filesystem::exists(model_dir + "/model.safetensors")) {
+        return false;
+    }
+
+    config.audio_event_models = {"ced-tiny"};
+    asr::engine::AudioModels audio_models(config, pool);
+    asr::AsrServiceImpl service(config, pool, audio_models);
+    int port = 0;
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&service);
+    auto server = builder.BuildAndStart();
+    require(server != nullptr, "audio event server started");
+    auto tagging = grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
+                                       grpc::InsecureChannelCredentials());
+
+    const auto windows_before = scrape_metric_value(http_get_metrics(metrics_port),
+                                                    "grpc_asr_audio_event_windows_total");
+    require(windows_before.has_value(), "grpc_asr_audio_event_windows_total is exported");
+
+    // The transcript is what it is without tags, and the tags ride along.
+    const StreamResult plain = transcribe(tagging, options_for("tiny.en"), jfk);
+    require(plain.status.ok() && plain.audio_events.empty() &&
+                !plain.complete.has_audio_event_summary(),
+            "no tags and no summary unless audio_events was set");
+    result = transcribe(tagging, tagged, jfk);
+    require(result.status.ok(), "tagged wav transcribes OK: " + result.status.error_message());
+    require(final_text(result) == final_text(plain), "tagging does not change the transcript");
+    require(result.got_complete && result.complete_last,
+            "every tag window arrives before the trailer");
+
+    // jfk.wav is 11 s: one full 10.12 s window and the 0.88 s left.
+    require(result.audio_events.size() == 2,
+            "11 s are two windows, got " + std::to_string(result.audio_events.size()));
+    const asrv1::AudioEventWindow& first = result.audio_events[0];
+    const asrv1::AudioEventWindow& last = result.audio_events[1];
+    require(first.index() == 0 && first.start_ms() == 0 && first.end_ms() == 10120 &&
+                last.index() == 1 && last.start_ms() == 10120 && last.end_ms() == 11000,
+            "windows tile the audio");
+    require(first.model() == "ced-tiny" && !first.has_channel(), "a mixdown window");
+    require(first.tags_size() >= 3 && first.tags_size() <= 10, "default top 10 above 0.1");
+    require(first.tags(0).label() == "Speech" && first.tags(0).class_index() == 0 &&
+                std::abs(first.tags(0).score() - 0.963f) < 0.02f,
+            "a speech recording's first tag is Speech near 0.96, got " + first.tags(0).label() +
+                " " + std::to_string(first.tags(0).score()));
+    for (const asrv1::AudioEventWindow& window : result.audio_events) {
+        for (int i = 0; i < window.tags_size(); i++) {
+            require(window.tags(i).score() >= 0.1f && !window.tags(i).label().empty(),
+                    "tags are named and at or above the default min_score");
+            require(i == 0 || window.tags(i - 1).score() >= window.tags(i).score(),
+                    "tags are ordered by score");
+        }
+    }
+    const asrv1::AudioEventSummary& summary = result.complete.audio_event_summary();
+    require(result.complete.has_audio_event_summary() && summary.model() == "ced-tiny" &&
+                summary.window_count() == 2 && summary.tagged_duration_ms() == 11000,
+            "the trailer's summary covers both windows and the whole audio");
+    require(summary.classes_size() >= 3 && summary.classes(0).label() == "Speech" &&
+                summary.classes(0).max_score() == first.tags(0).score() &&
+                summary.classes(0).reported_window_count() == 2 &&
+                summary.classes(0).reported_duration_ms() == 11000,
+            "Speech leads the summary, reported in both windows");
+
+    // Options: a named model, every class, one class, a threshold.
+    asrv1::TranscribeOptions options = tagged;
+    options.mutable_audio_events()->set_model("ced-tiny");
+    options.mutable_audio_events()->set_top_k(527);
+    options.mutable_audio_events()->set_min_score(0.0f);
+    result = transcribe(tagging, options, jfk);
+    require(result.status.ok() && result.audio_events.size() == 2 &&
+                result.audio_events[0].tags_size() == 527 &&
+                result.audio_events[1].tags_size() == 527,
+            "top_k 527 with min_score 0 reports every class of every window");
+    require(result.complete.audio_event_summary().classes_size() == 527,
+            "and the summary lists every class");
+    options.mutable_audio_events()->set_top_k(1);
+    result = transcribe(tagging, options, jfk);
+    require(result.status.ok() && result.audio_events[0].tags_size() == 1 &&
+                result.audio_events[0].tags(0).label() == "Speech",
+            "top_k 1 reports the best class");
+    options.mutable_audio_events()->set_top_k(0);
+    options.mutable_audio_events()->set_min_score(0.9f);
+    result = transcribe(tagging, options, jfk);
+    require(result.status.ok() && result.audio_events[0].tags_size() == 2 &&
+                result.audio_events[1].tags_size() == 0,
+            "min_score 0.9 keeps Speech and Male speech in the first window and nothing in the "
+            "tail, which is still reported");
+
+    // Bad options are refused before any media is read.
+    const auto refused = [&](asrv1::TranscribeOptions bad_options, const std::string& word) {
+        const StreamResult rejected = transcribe(tagging, bad_options, jfk);
+        require(rejected.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+                    rejected.status.error_message().find(word) != std::string::npos,
+                word + " is INVALID_ARGUMENT, got " + rejected.status.error_message());
+        require(!rejected.got_media_info, "refused before the media is read");
+    };
+    options = tagged;
+    options.mutable_audio_events()->set_model("ced-base");
+    refused(options, "'ced-base' is not loaded (loaded: ced-tiny)");
+    options = tagged;
+    options.mutable_audio_events()->set_top_k(528);
+    refused(options, "top_k");
+    options = tagged;
+    options.mutable_audio_events()->set_min_score(1.5f);
+    refused(options, "min_score");
+
+    // Per channel: each channel is tagged on its own, and says which it is.
+    options = tagged;
+    options.set_channel_mode(asrv1::CHANNEL_MODE_PER_CHANNEL);
+    options.mutable_audio_events()->set_top_k(3);
+    options.mutable_audio_events()->set_min_score(0.0f);
+    result = transcribe(tagging, options, make_stereo_jfk_ch0_wav(jfk));
+    require(result.status.ok(), "stereo per channel with tags: " + result.status.error_message());
+    require(result.audio_events.size() == 4, "two windows for each of two channels, got " +
+                                                 std::to_string(result.audio_events.size()));
+    int per_channel[2] = {0, 0};
+    for (const asrv1::AudioEventWindow& window : result.audio_events) {
+        require(window.has_channel() && window.channel() < 2, "a per-channel window names it");
+        require(window.index() == static_cast<uint32_t>(per_channel[window.channel()]++),
+                "window indexes count per channel");
+        if (window.index() == 0) {
+            const bool speech_first = window.tags(0).label() == "Speech";
+            require(speech_first == (window.channel() == 0),
+                    "the spoken channel leads with Speech and the silent one does not: channel " +
+                        std::to_string(window.channel()) + " leads with " +
+                        window.tags(0).label());
+        }
+    }
+    require(result.complete.audio_event_summary().window_count() == 4 &&
+                result.complete.audio_event_summary().tagged_duration_ms() == 22000,
+            "the summary adds the channels up");
+
+    // Tags are live: the first window leaves while the client still holds
+    // the end of the media, not after the whole upload was read.
+    {
+        const std::string tone = make_wav(30.0, 440.0);
+        auto stub = asrv1::AsrService::NewStub(tagging);
+        grpc::ClientContext context;
+        auto stream = stub->Transcribe(&context);
+        asrv1::TranscribeRequest request;
+        *request.mutable_options() = tagged;
+        stream->Write(request);
+        const size_t send_now = tone.size() - kChunk;
+        for (size_t offset = 0; offset < send_now; offset += kChunk) {
+            request.Clear();
+            request.mutable_chunk()->set_data(
+                tone.substr(offset, std::min(kChunk, send_now - offset)));
+            require(stream->Write(request), "the upload is accepted");
+        }
+        asrv1::TranscribeResponse response;
+        bool window_during_upload = false;
+        size_t windows = 0;
+        while (!window_during_upload && stream->Read(&response)) {
+            if (response.event_case() == asrv1::TranscribeResponse::kAudioEvents) {
+                window_during_upload = true;
+                windows++;
+                require(response.audio_events().index() == 0 &&
+                            response.audio_events().end_ms() == 10120,
+                        "the first window covers the first 10.12 s");
+            }
+        }
+        require(window_during_upload,
+                "a tag window arrives while the client still holds the last media chunk");
+        request.Clear();
+        request.mutable_chunk()->set_data(tone.substr(send_now));
+        stream->Write(request);
+        stream->WritesDone();
+        bool complete = false;
+        while (stream->Read(&response)) {
+            if (response.event_case() == asrv1::TranscribeResponse::kAudioEvents) {
+                require(!complete, "no tag window after the trailer");
+                windows++;
+            } else if (response.event_case() == asrv1::TranscribeResponse::kComplete) {
+                complete = true;
+                require(response.complete().audio_event_summary().window_count() == 3 &&
+                            response.complete().audio_event_summary().tagged_duration_ms() ==
+                                30000,
+                        "30 s are three windows");
+            }
+        }
+        const grpc::Status status = stream->Finish();
+        require(status.ok() && complete && windows == 3,
+                "the live-tagged stream completes: " + status.error_message());
+    }
+
+    // A folded document still comes with the typed tag events beside it.
+    options = tagged;
+    options.set_emit_document(true);
+    result = transcribe(tagging, options, jfk);
+    require(result.status.ok() && result.documents == 1 && result.audio_events.size() == 2 &&
+                result.complete.audio_event_summary().window_count() == 2,
+            "emit_document and audio_events together: " + result.status.error_message());
+
+    // GetServiceInfo: the model, where it runs, and what it is licensed as.
+    {
+        auto stub = asrv1::AsrService::NewStub(tagging);
+        grpc::ClientContext context;
+        asrv1::GetServiceInfoResponse info;
+        require(stub->GetServiceInfo(&context, {}, &info).ok() && info.audio_models_size() == 1,
+                "GetServiceInfo lists the audio model");
+        const asrv1::AudioModelInfo& model = info.audio_models(0);
+        require(model.id() == "ced-tiny" && model.task() == asrv1::AUDIO_MODEL_TASK_EVENT_TAGS &&
+                    model.class_count() == 527,
+                "id, task and class count");
+        require(model.device() == "CPU", "the cpu backend's audio model is on the CPU: " +
+                                             model.device());
+        require(model.compute_nodes() > 0 &&
+                    model.compute_nodes_on_device() == model.compute_nodes(),
+                "every compute node is on the device");
+        require(model.weights_bytes() > 20'000'000 && model.compute_bytes() > 0,
+                "memory is reported");
+        require(model.license() == "Apache-2.0" && !model.non_commercial() &&
+                    model.source_url() == pin->source_url() &&
+                    model.weights_sha256() == pin->weights_sha256,
+                "licence, origin and hash are the pinned ones");
+    }
+
+    const std::string metrics = http_get_metrics(metrics_port);
+    const auto windows_after = scrape_metric_value(metrics, "grpc_asr_audio_event_windows_total");
+    const auto off_device =
+        scrape_metric_value(metrics, "grpc_asr_audio_model_off_device_nodes_total");
+    const auto seconds =
+        scrape_metric_value(metrics, "grpc_asr_audio_event_inference_seconds_total");
+    require(windows_after.has_value() && *windows_after >= *windows_before + 17.0,
+            "grpc_asr_audio_event_windows_total counts the windows");
+    require(off_device.has_value() && *off_device == 0.0,
+            "grpc_asr_audio_model_off_device_nodes_total stays 0");
+    require(seconds.has_value() && *seconds > 0.0,
+            "grpc_asr_audio_event_inference_seconds_total moves");
+    server->Shutdown();
+    return true;
+}
+
 void verify_service_info(const std::shared_ptr<grpc::Channel>& channel) {
     auto stub = asrv1::AsrService::NewStub(channel);
     grpc::ClientContext context;
@@ -2017,7 +2339,8 @@ int main() {
     try {
         asr::MetricsHttpServer metrics("127.0.0.1:0");
         asr::engine::ModelPool pool(config);
-        asr::AsrServiceImpl service(config, pool);
+        asr::engine::AudioModels audio_models(config, pool);
+        asr::AsrServiceImpl service(config, pool, audio_models);
 
         int port = 0;
         grpc::ServerBuilder builder;
@@ -2052,6 +2375,14 @@ int main() {
         verify_decode_warnings(channel, jfk, have_ffmpeg() ? sample : nullptr);
         verify_byte_cap(config, pool);
         verify_service_info(channel);
+        if (!verify_audio_events(channel, config, pool, jfk, metrics.port())) {
+            const int missing =
+                missing_model_input("no ced-tiny weights under " + config.models_dir + "/audio");
+            if (missing != 77) {
+                return missing;
+            }
+            std::println("note: ced-tiny not provisioned; the tagging cases were not run");
+        }
         if (have_ffmpeg()) {
             verify_video(channel, sample);
             verify_ogg(channel, sample);

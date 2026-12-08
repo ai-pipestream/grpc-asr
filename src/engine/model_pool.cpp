@@ -166,6 +166,7 @@ ModelPool::ModelPool(const Config& config) : backend_(config.backend), warmed_up
         cparams.use_gpu = true;
         cparams.gpu_device = cuda.gpu_index;
         placement_ = "full graph on " + cuda.name + " (" + cuda.description + ")";
+        compute_device_label_ = cuda.name + " (" + cuda.description + ")";
         std::println("grpc-asr cuda: GRPC_ASR_CUDA_DEVICE={} is ggml device {} ({})",
                      config.cuda_device, cuda.name, cuda.description);
     } else if (backend_ == "openvino") {
@@ -206,6 +207,10 @@ ModelPool::ModelPool(const Config& config) : backend_(config.backend), warmed_up
                                openvino_device.full_name + ")"
                          : "encoder on OpenVINO " + openvino_device.id + " (" +
                                openvino_device.full_name + "), decoder on CPU";
+        if (openvino_full) {
+            compute_device_label_ =
+                "OpenVINO " + openvino_device.id + " (" + openvino_device.full_name + ")";
+        }
         std::println("grpc-asr openvino: mode {} (GRPC_ASR_OPENVINO_MODE), device {} ({})",
                      config.openvino_mode, openvino_device.id, openvino_device.full_name);
         if (openvino_full) {
@@ -215,7 +220,10 @@ ModelPool::ModelPool(const Config& config) : backend_(config.backend), warmed_up
     } else {
         cparams.use_gpu = false;
         placement_ = "full graph on CPU";
+        compute_device_label_ = "CPU";
     }
+    compute_device_ = required_device;
+    compute_device_requirement_ = requirement.empty() ? "GRPC_ASR_BACKEND=" + backend_ : requirement;
 
     std::vector<std::string> names = config.models;
     if (names.empty()) {

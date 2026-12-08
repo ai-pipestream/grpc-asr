@@ -70,6 +70,12 @@ provenance, plus a WebVTT-shaped sidecar the sink can export as
 models are the Whisper family (tiny through large-v3, plus distil
 variants); weights are files on disk, not a pip extra.
 
+Audio tagging runs here too, over the same decoded audio: small audio
+models (sound event tags first) on the same device as Whisper, streamed as
+typed events beside the segments. Their weights are downloaded by the
+operator from the publisher after accepting the licence and are never part
+of an image.
+
 ## What this process does not own
 
 | Concern | Owner |
