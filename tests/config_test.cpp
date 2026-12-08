@@ -22,7 +22,7 @@ void clear_env() {
           "GRPC_ASR_OPENVINO_MODE", "GRPC_ASR_OPENVINO_DEVICE", "GRPC_ASR_OPENVINO_CACHE_DIR",
           "GRPC_ASR_MODELS_DIR", "GRPC_ASR_MODELS", "GRPC_ASR_AUDIO_EVENT_MODELS",
           "GRPC_ASR_SPEAKER_EMBEDDING_MODELS", "GRPC_ASR_LANGUAGE_ID_MODELS",
-          "GRPC_ASR_AUDIO_EMBEDDING_MODELS",
+          "GRPC_ASR_AUDIO_EMBEDDING_MODELS", "GRPC_ASR_AUDIO_CAPTION_MODELS",
           "GRPC_ASR_CONCURRENCY",
           "GRPC_ASR_WARMUP", "GRPC_ASR_QUEUE_TIMEOUT_SECONDS",
           "GRPC_ASR_MAX_MEDIA_BYTES", "GRPC_ASR_MAX_DURATION_SECONDS",
@@ -355,6 +355,32 @@ void verify_audio_embedding_models() {
             "an audio embedding model named twice fails loud");
 }
 
+// GRPC_ASR_AUDIO_CAPTION_MODELS is the fifth list, under the same rules.
+void verify_audio_caption_models() {
+    clear_env();
+    require(load_config_from_env().audio_caption_models.empty(),
+            "no audio caption model is loaded unless one is named");
+    ::setenv("GRPC_ASR_AUDIO_CAPTION_MODELS", "", 1);
+    require(load_config_from_env().audio_caption_models.empty(),
+            "an empty GRPC_ASR_AUDIO_CAPTION_MODELS turns captions off cleanly");
+    ::setenv("GRPC_ASR_AUDIO_CAPTION_MODELS", " qwen3-omni-captioner ,", 1);
+    ::setenv("GRPC_ASR_AUDIO_EMBEDDING_MODELS", "clap-htsat-unfused", 1);
+    const Config config = load_config_from_env();
+    require(config.audio_caption_models.size() == 1 &&
+                config.audio_caption_models[0] == "qwen3-omni-captioner",
+            "audio caption models trimmed and split");
+    require(config.audio_embedding_models.size() == 1 &&
+                config.audio_embedding_models[0] == "clap-htsat-unfused" &&
+                config.audio_event_models.empty() && config.speaker_embedding_models.empty() &&
+                config.language_id_models.empty(),
+            "the five lists are separate");
+    ::unsetenv("GRPC_ASR_AUDIO_EMBEDDING_MODELS");
+    require(rejects("GRPC_ASR_AUDIO_CAPTION_MODELS", " , "),
+            "a list naming no audio caption model fails loud");
+    require(rejects("GRPC_ASR_AUDIO_CAPTION_MODELS", "qwen3-asr-0.6b,qwen3-asr-0.6b"),
+            "an audio caption model named twice fails loud");
+}
+
 }  // namespace
 
 int main() {
@@ -363,6 +389,7 @@ int main() {
         verify_speaker_embedding_models();
         verify_language_id_models();
         verify_audio_embedding_models();
+        verify_audio_caption_models();
         verify_defaults();
         verify_overrides();
         verify_models_list();

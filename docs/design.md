@@ -44,9 +44,10 @@ non-speech token suppression), `channel_mode` (`MIXDOWN` or `PER_CHANNEL`),
 3c), `speaker_embeddings` (a speaker embedding per window, from a
 speaker embedding model the server loaded; see 3c), `language_id` (the
 spoken language per window, from a spoken language model the server
-loaded; see 3c) and `audio_embeddings` (a general audio embedding per
+loaded; see 3c), `audio_embeddings` (a general audio embedding per
 window, from an audio embedding model the server loaded, which hears a
-48 kHz decode of its own; see 3c).
+48 kHz decode of its own; see 3c) and `audio_captions` (a description in
+words per window, from an audio caption model the server loaded; see 3c).
 
 Events, in order:
 
@@ -183,7 +184,7 @@ Validation and endpoint authorization run before any media byte is decoded:
   absent. Text with no segment to carry it (`response_format=json`, or an
   empty `segments` beside it) becomes one segment spanning the media.
 
-### 3c. Audio models beside the transcript (`TranscribeOptions.audio_events`, `speaker_embeddings`)
+### 3c. Audio models beside the transcript (`TranscribeOptions.audio_events`, `speaker_embeddings`, `language_id`, `audio_embeddings`, `audio_captions`)
 
 Small audio models run over the PCM the transcription already decodes. The
 service taps the reader each transcription pulls its samples through, so the
@@ -201,8 +202,9 @@ for CED), and the results leave on the same stream as the segments:
   memory, node placement, licence, origin and weights hash.
 
 Models are named in `GRPC_ASR_AUDIO_EVENT_MODELS` (and
-`GRPC_ASR_SPEAKER_EMBEDDING_MODELS`, `GRPC_ASR_LANGUAGE_ID_MODELS` and
-`GRPC_ASR_AUDIO_EMBEDDING_MODELS`, below) and loaded at startup on the
+`GRPC_ASR_SPEAKER_EMBEDDING_MODELS`, `GRPC_ASR_LANGUAGE_ID_MODELS`,
+`GRPC_ASR_AUDIO_EMBEDDING_MODELS` and `GRPC_ASR_AUDIO_CAPTION_MODELS`,
+below) and loaded at startup on the
 backend's device. The catalogue (`src/engine/audio_model_catalog.cpp`)
 pins each model's publisher repository, revision, file hashes and licence;
 the server loads only files with the pinned SHA-256 from
@@ -394,9 +396,78 @@ On the CPU backend the embedding is the transformers library's to the
 sixth decimal; on an OpenVINO device, in 16-bit floats, to a cosine of
 0.99998.
 
-The folded Document carries none of the four: the vendored Document
-schema has no typed slot for sound events, for a vector of floats or for a
-second language reading, and nothing is written to a custom field or over
+Audio captions (`TranscribeOptions.audio_captions`, models in
+`GRPC_ASR_AUDIO_CAPTION_MODELS`) are the fifth task, and the first whose
+model is not one of this service's own graphs:
+
+- `AudioCaptionWindow` (response event 11): one per window, in time order,
+  as soon as it is written, with the window's time range, the text, the
+  tokens the audio and the prompt took, the tokens written, and `truncated`
+  when the text stopped at the limit. Windows tile the audio, `window_ms`
+  long (5 to 60 s, 30 s by default); the last one ends where the audio does
+  and is dropped when it is under one second.
+- `TranscriptComplete.audio_caption_summary`: model, caption count, audio
+  described, the window and limit used, tokens written, captions cut short.
+- `AudioModelInfo.host_lookup_nodes`, `host_bytes` and `stand_in`: see
+  below.
+
+The model is Qwen3-Omni-30B-A3B-Captioner, a text model with an audio
+encoder in front, and llama.cpp is the runtime that runs such a model on
+ggml. So llama.cpp is fetched after whisper.cpp (tag v0.6.0, the one the
+pinned whisper.cpp pairs itself with in its own talk-llama example), finds
+the `ggml` target whisper.cpp created and builds on it, and its library and
+libmtmd are linked into the server: one ggml, one set of backends, one
+device. Nothing else of llama.cpp is built (no server, no tools, no
+common library). `AudioCaptionModel` (`src/engine/audio_caption_model.cpp`)
+holds the text model, a context and the audio front end; one caption is one
+ChatML turn that holds the audio and nothing else, as the publisher's card
+prescribes, decoded greedily, with the context cleared before each window
+so that a caption depends on its own audio alone. Inference is serialized
+process-wide: two windows are never decoded at once on one context.
+
+A caption takes seconds where the other models take milliseconds, so it
+does not run on the transcription's thread. `AudioCaptioner`
+(`src/engine/audio_captioner.cpp`) is fed from the same tap as the other
+models, cuts the PCM into windows and hands each to a thread of its own:
+one window is being described, at most one waits, and one fills. When the
+transcription gets a whole window ahead, the tap blocks until the model is
+free, which is the stream's ordinary backpressure and bounds memory at
+three windows of PCM however long the media. A stream that ends, is
+cancelled, or whose client stops reading sets a stop flag the decoding loop
+checks before every token.
+
+Placement is recorded by a two-line hook patched into llama.cpp at fetch
+time (`cmake/PatchLlamaPlacement.cmake`): after each graph the text model
+or the audio encoder computes, the scheduler's choice for every node is
+counted the way it is for Whisper. One kind of node is allowed off the
+device and counted on its own: llama.cpp keeps the token table in host
+memory and its lookups (`GET_ROWS`) run on the CPU backend. They move no
+arithmetic off the device, and no setting moves them onto it. Any other
+node off the device fails the warmup at startup, and one in a later request
+counts into `grpc_asr_audio_model_off_device_nodes_total`.
+
+ggml's OpenVINO backend does not run the audio encoder's graph: it reads a
+view of an input as a text model's dynamic sequence dimension (the
+encoder's convolution front end fails with a dynamic dimension mismatch),
+and its translation of `REPEAT` for the position embeddings produces a tile
+of the wrong shape. So a caption model with `GRPC_ASR_BACKEND=openvino` is
+refused at startup, in words. Making it run there means either extending
+that backend's translation for these graphs or carrying a second ggml
+backend for Intel in the OpenVINO image (llama.cpp's own Intel paths are
+SYCL and Vulkan); neither is part of this change.
+
+The catalogue pins two caption models. `qwen3-omni-captioner` is a
+third-party GGUF conversion of the publisher's weights (the publisher
+released safetensors only): 17.3 GiB of text model at 4 bits and 2.1 GiB of
+audio encoder. `qwen3-asr-0.6b` is ggml-org's conversion of Qwen3-ASR-0.6B,
+the same construction at a small fraction of the size, marked `stand_in`: the
+tests run it, because its output is checkable (it writes what is spoken)
+and it fits anywhere. Nothing in the code is specific to either.
+
+The folded Document carries none of the five: the vendored Document
+schema has no typed slot for sound events, for a vector of floats, for a
+second language reading or for a description of a stretch of audio, and
+nothing is written to a custom field, into the transcript's text or over
 the transcript's language in their place. They stay on the typed stream
 until the schema gains one.
 

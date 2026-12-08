@@ -12,6 +12,12 @@ grpc-asr-server, the one program this repository builds, links the following nat
   fetched at build time): MIT License.
 - miniaudio (third_party/miniaudio/miniaudio.h, vendored): public domain
   (Unlicense) or MIT No Attribution, at your choice.
+- llama.cpp and its libmtmd (https://github.com/ggml-org/llama.cpp, v0.6.0,
+  fetched at build time, built on whisper.cpp's ggml): MIT License. libmtmd
+  compiles in the following from llama.cpp's vendor tree: a second copy of
+  miniaudio (as above), stb_image (public domain or MIT), subprocess.h
+  (Unlicense), xxHash (BSD 2-Clause), SHA-1 by Steve Reid and SHA-256 by
+  Igor Pavlov (public domain), and rotate-bits (MIT).
 - gRPC (https://github.com/grpc/grpc, v1.83.0, fetched at build time):
   Apache License 2.0, together with the libraries it builds from its own
   third_party tree (Protocol Buffers, Abseil, BoringSSL, c-ares, RE2, upb,
@@ -71,7 +77,13 @@ https://huggingface.co/speechbrain/spkrec-ecapa-voxceleb, Apache License
 2.0; SpeechBrain's VoxLingua107 spoken language classifier,
 https://huggingface.co/speechbrain/lang-id-voxlingua107-ecapa, Apache
 License 2.0; LAION's CLAP, https://huggingface.co/laion/clap-htsat-unfused,
-Apache License 2.0) are downloaded by the
+Apache License 2.0; Alibaba Qwen's Qwen3-Omni-30B-A3B-Captioner,
+https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Captioner, Apache License
+2.0, in the GGUF conversion at
+https://huggingface.co/presencesw/Qwen3-Omni-30B-A3B-Captioner-GGUF; and
+Qwen3-ASR-0.6B in ggml-org's GGUF conversion,
+https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF, Apache License 2.0)
+are downloaded by the
 operator from their publisher with scripts/fetch-audio-models.sh, which
 shows each model's licence and asks for an OK first, and are used under the
 publisher's licence. A model whose licence forbids commercial use is marked

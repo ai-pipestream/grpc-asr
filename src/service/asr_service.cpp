@@ -18,6 +18,7 @@
 #include "document/document_fold.h"
 #include "engine/audio_event_tagger.h"
 #include "engine/docling_asr_options.h"
+#include "engine/audio_captioner.h"
 #include "engine/audio_embedder.h"
 #include "engine/language_id_tagger.h"
 #include "engine/remote_engine.h"
@@ -235,6 +236,9 @@ struct PreparedCall {
     // The same for TranscribeOptions.audio_embeddings.
     engine::AudioEmbeddingModel* embedding_model = nullptr;
     engine::AudioEmbeddingSettings embedding_settings;
+    // The same for TranscribeOptions.audio_captions.
+    engine::AudioCaptionModel* caption_model = nullptr;
+    engine::AudioCaptionSettings caption_settings;
 };
 
 // Sound event tagging for one stream: taps the PCM each transcription pulls,
@@ -548,6 +552,78 @@ class AudioEmbeddingRun {
     std::vector<std::unique_ptr<engine::AudioEmbedder>> embedders_;
 };
 
+// Descriptions in words for one stream. A caption takes seconds, so each
+// channel's captioner describes its windows on a thread of its own
+// (engine/audio_captioner.h): the tap only copies the samples, and holds the
+// transcription back only when it is a whole window ahead of the captions.
+// The captions leave on the stream as they are written, among the segments;
+// finish() waits for the last.
+class AudioCaptionRun {
+  public:
+    AudioCaptionRun(const PreparedCall& call, LockedWriter& writer)
+        : model_(call.caption_model), settings_(call.caption_settings), writer_(writer) {}
+
+    // `read` itself when captions are off; otherwise a reader that hands on
+    // exactly what `read` returns and feeds the same samples to a
+    // captioner.
+    engine::Transcriber::PcmRead tap(engine::Transcriber::PcmRead read,
+                                     std::optional<uint32_t> channel) {
+        if (model_ == nullptr) {
+            return read;
+        }
+        engine::AudioCaptioner* captioner = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            captioners_.push_back(std::make_unique<engine::AudioCaptioner>(
+                [model = model_](std::span<const float> pcm, uint32_t max_tokens,
+                                 const std::function<bool()>& stop) {
+                    return model->caption(pcm, max_tokens, stop);
+                },
+                model_->id(), model_->sample_rate(), settings_, channel,
+                [this](const asrv1::AudioCaptionWindow& window) {
+                    asrv1::TranscribeResponse response;
+                    *response.mutable_audio_caption() = window;
+                    return writer_.write(response);
+                }));
+            captioner = captioners_.back().get();
+        }
+        return [read = std::move(read), captioner](float* out, size_t max_samples) {
+            const size_t got = read(out, max_samples);
+            if (got > 0) {
+                captioner->feed({out, got});
+            }
+            return got;
+        };
+    }
+
+    // Every channel's audio has ended: describes the last stretch of each
+    // channel, waits for every caption and writes the totals to the
+    // trailer. Returns false when the client went away meanwhile.
+    bool finish(asrv1::TranscriptComplete* complete) {
+        if (model_ == nullptr) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        engine::AudioCaptionTotals totals;
+        for (const std::unique_ptr<engine::AudioCaptioner>& captioner : captioners_) {
+            captioner->finish();
+            if (captioner->stopped()) {
+                return false;
+            }
+            totals.merge(captioner->totals());
+        }
+        totals.fill(model_->id(), settings_, complete->mutable_audio_caption_summary());
+        return true;
+    }
+
+  private:
+    engine::AudioCaptionModel* model_;
+    engine::AudioCaptionSettings settings_;
+    LockedWriter& writer_;
+    std::mutex mutex_;
+    std::vector<std::unique_ptr<engine::AudioCaptioner>> captioners_;
+};
+
 // Everything that listens to a stream's decoded audio beside the
 // transcription. The audio is decoded once for the transcript, and the
 // models that hear at its rate hear the same samples the transcript is made
@@ -559,7 +635,8 @@ class AudioTaps {
         : events_(call, writer),
           speakers_(call, writer),
           languages_(call, writer),
-          embeddings_(call, writer) {}
+          embeddings_(call, writer),
+          captions_(call, writer) {}
 
     // The rate of the second decode `tap` needs; unset when it needs none.
     std::optional<uint32_t> wide_sample_rate() const { return embeddings_.sample_rate(); }
@@ -570,14 +647,18 @@ class AudioTaps {
                                      std::optional<uint32_t> channel,
                                      media::AudioAtRate* wide) {
         return embeddings_.tap(
-            languages_.tap(speakers_.tap(events_.tap(std::move(read), channel), channel), channel),
+            captions_.tap(
+                languages_.tap(speakers_.tap(events_.tap(std::move(read), channel), channel),
+                               channel),
+                channel),
             channel, wide);
     }
 
     // The audio has ended; false when the client went away meanwhile.
     bool finish(asrv1::TranscriptComplete* complete) {
         return events_.finish(complete) && speakers_.finish(complete) &&
-               languages_.finish(complete) && embeddings_.finish(complete);
+               languages_.finish(complete) && embeddings_.finish(complete) &&
+               captions_.finish(complete);
     }
 
   private:
@@ -585,6 +666,7 @@ class AudioTaps {
     SpeakerEmbeddingRun speakers_;
     LanguageIdRun languages_;
     AudioEmbeddingRun embeddings_;
+    AudioCaptionRun captions_;
 };
 
 grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
@@ -1374,6 +1456,12 @@ grpc::Status AsrServiceImpl::Transcribe(
                        "TranscribeOptions.audio_embeddings cannot be combined with remote: a "
                        "remote transcription decodes no audio on this server to embed"});
     }
+    if (options.has_remote() && options.has_audio_captions()) {
+        return reject(StreamEndResult::kInvalidMedia,
+                      {grpc::StatusCode::INVALID_ARGUMENT,
+                       "TranscribeOptions.audio_captions cannot be combined with remote: a "
+                       "remote transcription decodes no audio on this server to describe"});
+    }
     if (options.has_remote()) {
         if (grpc::Status status = engine::validate_remote_options(options.remote()); !status.ok()) {
             return reject(StreamEndResult::kInvalidMedia, std::move(status));
@@ -1536,6 +1624,33 @@ grpc::Status AsrServiceImpl::Transcribe(
         }
         if (const auto problem = engine::parse_audio_embedding_options(
                 options.audio_embeddings(), *call.embedding_model, &call.embedding_settings);
+            problem.has_value()) {
+            return reject(StreamEndResult::kInvalidMedia,
+                          {grpc::StatusCode::INVALID_ARGUMENT, *problem});
+        }
+    }
+
+    if (options.has_audio_captions()) {
+        // And for captions: a caption model or an error, before any media
+        // is read.
+        const std::string& wanted = options.audio_captions().model();
+        call.caption_model = audio_models_.caption_model(wanted);
+        if (call.caption_model == nullptr) {
+            if (audio_models_.caption_model("") == nullptr) {
+                return reject(StreamEndResult::kInvalidMedia,
+                              {grpc::StatusCode::FAILED_PRECONDITION,
+                               "TranscribeOptions.audio_captions: this server loaded no audio "
+                               "caption model (GRPC_ASR_AUDIO_CAPTION_MODELS is empty)"});
+            }
+            return reject(StreamEndResult::kInvalidMedia,
+                          {grpc::StatusCode::INVALID_ARGUMENT,
+                           "audio caption model '" + wanted + "' is not loaded (loaded: " +
+                               audio_models_.caption_model_ids() + ")"});
+        }
+        if (const auto problem = engine::parse_audio_caption_options(
+                options.audio_captions(), call.caption_model->id(),
+                call.caption_model->sample_rate(), call.caption_model->limits(),
+                &call.caption_settings);
             problem.has_value()) {
             return reject(StreamEndResult::kInvalidMedia,
                           {grpc::StatusCode::INVALID_ARGUMENT, *problem});

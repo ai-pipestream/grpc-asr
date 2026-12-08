@@ -17,6 +17,7 @@ constexpr std::string_view kEventSetting = "GRPC_ASR_AUDIO_EVENT_MODELS";
 constexpr std::string_view kSpeakerSetting = "GRPC_ASR_SPEAKER_EMBEDDING_MODELS";
 constexpr std::string_view kLanguageSetting = "GRPC_ASR_LANGUAGE_ID_MODELS";
 constexpr std::string_view kEmbeddingSetting = "GRPC_ASR_AUDIO_EMBEDDING_MODELS";
+constexpr std::string_view kCaptionSetting = "GRPC_ASR_AUDIO_CAPTION_MODELS";
 
 double mebibytes(uint64_t bytes) {
     return static_cast<double>(bytes) / (1024.0 * 1024.0);
@@ -139,7 +140,8 @@ asrv1::AudioModelInfo* describe_model(const AudioModelCatalogEntry& catalog, con
 
 AudioModels::AudioModels(const Config& config, const ModelPool& pool) {
     if (config.audio_event_models.empty() && config.speaker_embedding_models.empty() &&
-        config.language_id_models.empty() && config.audio_embedding_models.empty()) {
+        config.language_id_models.empty() && config.audio_embedding_models.empty() &&
+        config.audio_caption_models.empty()) {
         return;
     }
     AudioModelDevice device;
@@ -154,7 +156,9 @@ AudioModels::AudioModels(const Config& config, const ModelPool& pool) {
                                          : !config.speaker_embedding_models.empty()
                                              ? kSpeakerSetting
                                          : !config.language_id_models.empty() ? kLanguageSetting
-                                                                              : kEmbeddingSetting;
+                                         : !config.audio_embedding_models.empty()
+                                             ? kEmbeddingSetting
+                                             : kCaptionSetting;
         throw std::invalid_argument(
             std::string(setting) +
             " needs GRPC_ASR_OPENVINO_MODE=full under GRPC_ASR_BACKEND=openvino: the encoder "
@@ -244,6 +248,33 @@ AudioModels::AudioModels(const Config& config, const ModelPool& pool) {
         print_licence(entry);
         embedding_models_.push_back(std::move(loaded));
     }
+
+    for (const std::string& id : config.audio_caption_models) {
+        const AudioModelCatalogEntry& entry = known_model(
+            id, AudioModelTask::kAudioCaption, kCaptionSetting, "an audio caption model");
+        const PinnedFiles files = pinned_files(entry, config.models_dir, kCaptionSetting);
+
+        Loaded<AudioCaptionModel> loaded;
+        loaded.catalog = &entry;
+        loaded.model =
+            std::make_unique<AudioCaptionModel>(id, files.weights, files.head, device, threads);
+        const AudioCaptionModel& model = *loaded.model;
+        // "compute nodes on the device" counts the nodes that belong on the
+        // device, as it does for the other audio models, so a/a is a whole
+        // placement; llama.cpp's token lookups, which read the token table
+        // it keeps in host memory, are counted beside them.
+        std::println("grpc-asr audio model loaded: {} (audio captions{}) on {}; weights {:.1f} "
+                     "MiB and working memory {:.1f} MiB on the device, {:.1f} MiB in host "
+                     "memory; compute nodes on the device: {}/{}, token lookups on the host: {}",
+                     id, entry.stand_in ? ", a stand-in that writes what is spoken" : "",
+                     model.device_label(), mebibytes(model.weights_bytes()),
+                     mebibytes(model.compute_bytes()), mebibytes(model.host_bytes()),
+                     model.compute_nodes_on_device(),
+                     model.compute_nodes() - model.host_lookup_nodes(),
+                     model.host_lookup_nodes());
+        print_licence(entry);
+        caption_models_.push_back(std::move(loaded));
+    }
 }
 
 AudioModels::~AudioModels() = default;
@@ -280,6 +311,14 @@ std::string AudioModels::embedding_model_ids() const {
     return loaded_ids(embedding_models_);
 }
 
+AudioCaptionModel* AudioModels::caption_model(std::string_view id) const {
+    return find_loaded(caption_models_, id);
+}
+
+std::string AudioModels::caption_model_ids() const {
+    return loaded_ids(caption_models_);
+}
+
 void AudioModels::describe(asrv1::GetServiceInfoResponse* response) const {
     for (const auto& loaded : event_models_) {
         describe_model(*loaded.catalog, *loaded.model, asrv1::AUDIO_MODEL_TASK_EVENT_TAGS, response)
@@ -299,6 +338,31 @@ void AudioModels::describe(asrv1::GetServiceInfoResponse* response) const {
         describe_model(*loaded.catalog, *loaded.model, asrv1::AUDIO_MODEL_TASK_AUDIO_EMBEDDING,
                        response)
             ->set_embedding_dimensions(static_cast<uint32_t>(loaded.model->dimensions()));
+    }
+    for (const auto& loaded : caption_models_) {
+        // A caption model is not one graph of one size, so it describes
+        // itself: its window is the request's choice, and a few of its
+        // nodes are token lookups in host memory.
+        const AudioModelCatalogEntry& catalog = *loaded.catalog;
+        const AudioCaptionModel& model = *loaded.model;
+        asrv1::AudioModelInfo* info = response->add_audio_models();
+        info->set_id(std::string(catalog.id));
+        info->set_task(asrv1::AUDIO_MODEL_TASK_AUDIO_CAPTION);
+        info->set_device(model.device_label());
+        info->set_weights_bytes(model.weights_bytes());
+        info->set_compute_bytes(model.compute_bytes());
+        info->set_host_bytes(model.host_bytes());
+        info->set_compute_nodes(static_cast<uint32_t>(model.compute_nodes()));
+        info->set_compute_nodes_on_device(static_cast<uint32_t>(model.compute_nodes_on_device()));
+        info->set_host_lookup_nodes(static_cast<uint32_t>(model.host_lookup_nodes()));
+        info->set_license(std::string(catalog.license));
+        info->set_non_commercial(catalog.non_commercial);
+        info->set_source_url(catalog.source_url());
+        info->set_weights_sha256(std::string(catalog.weights_sha256));
+        info->set_window_ms(static_cast<uint32_t>(model.limits().max_window_samples * 1000ULL /
+                                                  model.sample_rate()));
+        info->set_sample_rate_hz(static_cast<uint32_t>(model.sample_rate()));
+        info->set_stand_in(catalog.stand_in);
     }
 }
 

@@ -58,6 +58,10 @@ struct Config {
     // ("clap-htsat-unfused"), under the same rules. Empty means none: a
     // request for audio embeddings fails FAILED_PRECONDITION.
     std::vector<std::string> audio_embedding_models;
+    // Audio caption models to load beside Whisper
+    // ("qwen3-omni-captioner"), under the same rules. Empty means none: a
+    // request for audio captions fails FAILED_PRECONDITION.
+    std::vector<std::string> audio_caption_models;
     // Concurrent transcriptions per model: whisper states created at
     // startup per loaded context.
     size_t concurrency = 2;

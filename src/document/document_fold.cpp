@@ -144,6 +144,13 @@ void AsrDocumentFold::consume(const asrv1::TranscribeResponse& event) {
             // embeddings (AudioEmbeddingWindow): a vector of floats has no
             // typed slot in the vendored Document schema.
             return;
+        case asrv1::TranscribeResponse::kAudioCaption:
+            // Captions stay on the typed stream (AudioCaptionWindow and the
+            // trailer's AudioCaptionSummary). The vendored Document schema
+            // has no typed slot for a description of a stretch of audio,
+            // and a caption is not transcript text, so it is not written
+            // into the body.
+            return;
         case asrv1::TranscribeResponse::kPartialSegment:
         case asrv1::TranscribeResponse::kDocument:
         case asrv1::TranscribeResponse::EVENT_NOT_SET:
