@@ -25,6 +25,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <istream>
 #include <print>
 #include <set>
 #include <sstream>
@@ -230,35 +231,70 @@ uint64_t resident_bytes() {
     return resident_pages * static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
 }
 
+// What one /proc/<pid>/fdinfo entry says its DRM client holds in memory:
+// the client's id (empty when the file is not a DRM client) and the sum of
+// its drm-total-<region> lines in bytes. The xe driver prints engine cycle
+// counters under the same prefix (drm-total-cycles-<engine>), which are not
+// memory and are left out.
+struct DrmClientMemory {
+    std::string client;
+    uint64_t bytes = 0;
+};
+
+DrmClientMemory parse_drm_fdinfo(std::istream& info) {
+    DrmClientMemory out;
+    std::string line;
+    while (std::getline(info, line)) {
+        std::istringstream fields(line);
+        std::string key;
+        fields >> key;
+        if (key == "drm-client-id:") {
+            fields >> out.client;
+        } else if (key.starts_with("drm-total-") && !key.starts_with("drm-total-cycles-")) {
+            uint64_t amount = 0;
+            std::string unit;
+            fields >> amount >> unit;
+            out.bytes += unit == "KiB" ? amount << 10 : unit == "MiB" ? amount << 20 : amount;
+        }
+    }
+    return out;
+}
+
+// The reader above on what the xe driver of an Arc B70 prints.
+void verify_drm_fdinfo_parsing() {
+    std::istringstream xe("pos:\t0\n"
+                          "drm-driver:\txe\n"
+                          "drm-client-id:\t71\n"
+                          "drm-total-cycles-ccs:\t7386047399\n"
+                          "drm-total-cycles-rcs:\t7386047399\n"
+                          "drm-cycles-ccs:\t1234\n"
+                          "drm-total-gtt:\t585308 KiB\n"
+                          "drm-resident-gtt:\t585308 KiB\n"
+                          "drm-total-vram0:\t1143 MiB\n"
+                          "drm-total-stolen:\t512\n");
+    const DrmClientMemory client = parse_drm_fdinfo(xe);
+    require(client.client == "71", "the DRM client id is read");
+    require(client.bytes == (585308ULL << 10) + (1143ULL << 20) + 512,
+            "memory regions are summed in bytes and cycle counters left out, got " +
+                std::to_string(client.bytes));
+    std::istringstream plain("pos:\t0\nflags:\t02\n");
+    const DrmClientMemory none = parse_drm_fdinfo(plain);
+    require(none.client.empty() && none.bytes == 0, "a plain file is no DRM client");
+}
+
 // Memory this process holds on DRM graphics devices in bytes, from the
 // kernel's per-client accounting in /proc/self/fdinfo (the xe and i915
-// drivers of Intel GPUs report it): the drm-total-<region> lines of each
-// DRM client, each client counted once. 0 where no open file is a DRM
-// client that reports them, as under CUDA and on a CPU.
+// drivers of Intel GPUs report it), each client counted once. 0 where no
+// open file is a DRM client that reports it, as under CUDA and on a CPU.
 uint64_t drm_device_bytes() {
     std::error_code error;
     std::set<std::string> clients;
     uint64_t total = 0;
     for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fdinfo", error)) {
         std::ifstream info(entry.path());
-        std::string line;
-        std::string client;
-        uint64_t held = 0;
-        while (std::getline(info, line)) {
-            std::istringstream fields(line);
-            std::string key;
-            fields >> key;
-            if (key == "drm-client-id:") {
-                fields >> client;
-            } else if (key.starts_with("drm-total-")) {
-                uint64_t amount = 0;
-                std::string unit;
-                fields >> amount >> unit;
-                held += unit == "KiB" ? amount << 10 : unit == "MiB" ? amount << 20 : amount;
-            }
-        }
-        if (!client.empty() && clients.insert(client).second) {
-            total += held;
+        const DrmClientMemory client = parse_drm_fdinfo(info);
+        if (!client.client.empty() && clients.insert(client.client).second) {
+            total += client.bytes;
         }
     }
     return total;
@@ -411,6 +447,7 @@ void verify_bad_files(const std::string& models_dir) {
 int main() {
     try {
         verify_config_parsing();
+        verify_drm_fdinfo_parsing();
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());
         return 1;
