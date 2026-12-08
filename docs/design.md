@@ -41,7 +41,8 @@ Document and provides extension fallback when magic sniffing is inconclusive),
 non-speech token suppression), `channel_mode` (`MIXDOWN` or `PER_CHANNEL`),
 `remote` (allowlisted outbound OpenAI-compatible transcription), and
 `audio_events` (sound event tags from an audio model the server loaded; see
-3c).
+3c) and `speaker_embeddings` (a speaker embedding per window, from a
+speaker embedding model the server loaded; see 3c).
 
 Events, in order:
 
@@ -178,7 +179,7 @@ Validation and endpoint authorization run before any media byte is decoded:
   absent. Text with no segment to carry it (`response_format=json`, or an
   empty `segments` beside it) becomes one segment spanning the media.
 
-### 3c. Audio models beside the transcript (`TranscribeOptions.audio_events`)
+### 3c. Audio models beside the transcript (`TranscribeOptions.audio_events`, `speaker_embeddings`)
 
 Small audio models run over the PCM the transcription already decodes. The
 service taps the reader each transcription pulls its samples through, so the
@@ -195,8 +196,9 @@ for CED), and the results leave on the same stream as the segments:
 - `GetServiceInfoResponse.audio_models`: each loaded model with its device,
   memory, node placement, licence, origin and weights hash.
 
-Models are named in `GRPC_ASR_AUDIO_EVENT_MODELS` and loaded at startup on
-the backend's device. The catalogue (`src/engine/audio_model_catalog.cpp`)
+Models are named in `GRPC_ASR_AUDIO_EVENT_MODELS` (and
+`GRPC_ASR_SPEAKER_EMBEDDING_MODELS`, below) and loaded at startup on the
+backend's device. The catalogue (`src/engine/audio_model_catalog.cpp`)
 pins each model's publisher repository, revision, file hashes and licence;
 the server loads only files with the pinned SHA-256 from
 `<GRPC_ASR_MODELS_DIR>/audio/<id>/`. Weights are never shipped: the operator
@@ -224,10 +226,62 @@ returned. Keys and values enter the attention node as half floats, the form
 ggml's CUDA and OpenVINO attention both take, and every weight tensor has a
 name of its own, which the OpenVINO backend keys its constants by.
 
-The folded Document does not carry the tags: the vendored Document schema
-has no typed slot for sound events, and nothing is written to a custom
-field in its place. They stay on the typed stream until the schema gains
-one.
+Speaker embeddings (`TranscribeOptions.speaker_embeddings`, models in
+`GRPC_ASR_SPEAKER_EMBEDDING_MODELS`) follow the same path with their own
+events:
+
+- `SpeakerEmbeddingWindow` (response event 8): one per window, as soon as
+  its audio is decoded, with the window's time range and the model's
+  vector as `repeated float` (192 values for ECAPA, not scaled to unit
+  length). Windows start every `hop_ms` (default: the window length, so
+  they tile; 250 ms at the least). The audio after the last full window is
+  covered by one more full window that ends where the audio does, so it
+  overlaps the one before it; audio shorter than a window is one window as
+  long as the audio.
+- `TranscriptComplete.speaker_embedding_summary`: model, window count,
+  dimensions, hop, and the audio covered (an overlap counted once).
+
+ECAPA-TDNN (`src/engine/speaker_embedding_model.cpp`) is SpeechBrain's
+`speechbrain/spkrec-ecapa-voxceleb`: 80 mel filterbank bands
+(`FbankFrontend` in `src/engine/audio_features.cpp`, matching SpeechBrain's
+`Fbank`), each band's mean over the window removed, then a convolution,
+three squeeze-excitation Res2Net blocks, attentive statistics pooling and a
+192-value projection. The publisher's file is a PyTorch checkpoint, a zip
+holding a pickle and one raw blob per tensor.
+`src/engine/torch_checkpoint.cpp` reads it as data: it walks the pickle
+with a fixed list of opcodes, builds only an ordered dictionary of tensor
+descriptions, refuses every other opcode and every other callable, and
+never runs anything the file names. The network runs as one ggml graph in
+`[channels, frames]` layout:
+
+- A convolution over time is a sum over its taps of matrix products, each
+  tap's `[out, in]` matrix times the input moved by the tap's distance.
+  The move is a product with a constant 0/1 `[frames, frames]` matrix that
+  also reflects the ends of the window, as the reference's padding does. A
+  gather with an index tensor would do the same, but ggml's OpenVINO
+  backend takes neither integer weights nor a gather over a computed
+  tensor.
+- BatchNorm is folded to a scale and a shift per channel at load; the one
+  before the last projection is folded into that projection's weights.
+- The model runs at one window length, 3 s. The reflected ends make a
+  window padded to a longer graph differ from the same window alone, and a
+  graph per length is a compiled model per length on OpenVINO; one length
+  gives the reference's embedding and one graph. A shorter window is
+  repeated to fill it.
+
+No voice activity detection gates the windows: a window of music or silence
+gets an embedding too, and the reader picks windows by the segments' times
+or the sound event tags. On the CPU backend the embedding is SpeechBrain's
+to 0.0005 per value. An OpenVINO device computes in 16-bit floats by
+default (bf16 on a Xeon with AMX, f16 on a GPU): the same graph is then
+within about 0.6 on values in the tens, a cosine of 0.99995, which is far
+inside what separates two speakers (two windows of one voice in one recording score about 0.65; SpeechBrain's
+own threshold for "same speaker" is 0.25).
+
+The folded Document carries neither the tags nor the embeddings: the
+vendored Document schema has no typed slot for sound events or for a
+vector of floats, and nothing is written to a custom field in their place.
+They stay on the typed stream until the schema gains one.
 
 ## 4. Mapping to Document (implemented in-repo)
 

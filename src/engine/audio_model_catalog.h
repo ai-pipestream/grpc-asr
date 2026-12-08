@@ -9,6 +9,7 @@ namespace asr::engine {
 // What an audio model that runs beside the transcript produces.
 enum class AudioModelTask {
     kEventTags,
+    kSpeakerEmbedding,
 };
 
 // One published audio model this build knows how to run: where its weights
@@ -30,6 +31,8 @@ struct AudioModelCatalogEntry {
     std::string_view revision;
     std::string_view weights_file;
     std::string_view weights_sha256;
+    // The model's own description of its sizes, read beside the weights.
+    // Both empty for a model whose sizes are in the weights file alone.
     std::string_view config_file;
     std::string_view config_sha256;
     // SPDX identifier of the licence the publisher states for the weights.

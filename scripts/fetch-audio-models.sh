@@ -12,9 +12,9 @@
 #   scripts/fetch-audio-models.sh ced-base /var/lib/grpc-asr/models
 #   scripts/fetch-audio-models.sh --list
 #
-# Files land in <models-dir>/audio/<model-id>/, where
-# GRPC_ASR_AUDIO_EVENT_MODELS=<model-id> finds them under
-# GRPC_ASR_MODELS_DIR=<models-dir>.
+# Files land in <models-dir>/audio/<model-id>/, where the server finds them
+# under GRPC_ASR_MODELS_DIR=<models-dir> once the model is named in the
+# setting for its task (the script prints which when it is done).
 #
 # --accept-license answers the question for unattended setups (CI, an image
 # an operator builds for their own cluster). It is still the operator's
@@ -25,12 +25,15 @@
 set -euo pipefail
 
 # id|repository|revision|weights file|weights sha256|config file|config sha256|licence|non-commercial|task
+# A model whose sizes are in its weights file alone has no config file: both
+# config fields are empty.
 pins() {
   cat <<'PINS'
 pin ced-tiny|mispeech/ced-tiny|ace276d29dd0bb3f3517b0fa8cf300738c409019|model.safetensors|0e086f0cd62814c6def89001f3f25193f75955696f6975ef6800af31d00d6dd7|config.json|3a060c57c28b8138cf66bbab2c0dcab79f07c871b600f52a06f2652bf3cad2bd|Apache-2.0|false|sound event tags
 pin ced-mini|mispeech/ced-mini|26c3ebcae85d4330f4fc26763f029539a3afcda0|model.safetensors|e4070d02ca53ec7a1df83bbf779a0e70bc2bbc0a9bacde6330e1dc37c990b215|config.json|4036cba16f3759f5588e731029327969ff30a475fe23268fa698530cd7fd10ea|Apache-2.0|false|sound event tags
 pin ced-small|mispeech/ced-small|06bb40c5ec089e96867ebc5246be02441f4a71e4|model.safetensors|a495e319a620dec4c8b7ca7bb927667ed68169a9efc1a943ccbf5d5c6f9c0c71|config.json|8b76f3ed8b7a443cbcc7d124d23c7faf222e690f338e4753920697282978cac9|Apache-2.0|false|sound event tags
 pin ced-base|mispeech/ced-base|db3e14a8db4c21b56b165261c39649741a900e7f|model.safetensors|314935693ed1dcef07576ca0c41277c51c642f3847bc5eb03918c5277eb79af9|config.json|ac55e3cecfd75f3cd2e1b1a22ad3f74b4b197655efd7e3a14dd5228293b32dfb|Apache-2.0|false|sound event tags
+pin ecapa-voxceleb|speechbrain/spkrec-ecapa-voxceleb|0f99f2d0ebe89ac095bcc5903c4dd8f72b367286|embedding_model.ckpt|0575cb64845e6b9a10db9bcb74d5ac32b326b8dc90352671d345e2ee3d0126a2|||Apache-2.0|false|speaker embeddings
 PINS
 }
 
@@ -55,11 +58,11 @@ for argument in "$@"; do
 done
 
 if $list; then
-  printf '%-10s %-18s %-22s %s\n' MODEL TASK LICENCE SOURCE
+  printf '%-15s %-19s %-22s %s\n' MODEL TASK LICENCE SOURCE
   while IFS='|' read -r id repository revision _ _ _ _ license non_commercial task; do
     id=${id#pin }
     $non_commercial && license="$license (non-commercial)"
-    printf '%-10s %-18s %-22s %s\n' "$id" "$task" "$license" \
+    printf '%-15s %-19s %-22s %s\n' "$id" "$task" "$license" \
       "https://huggingface.co/$repository/tree/$revision"
   done < <(pins)
   exit 0
@@ -84,7 +87,7 @@ verified() {
   [[ -f "$1" ]] && printf '%s  %s\n' "$2" "$1" | sha256sum -c - >/dev/null 2>&1
 }
 if verified "$destination/$weights_file" "$weights_sha256" &&
-   verified "$destination/$config_file" "$config_sha256"; then
+   { [[ -z "$config_file" ]] || verified "$destination/$config_file" "$config_sha256"; }; then
   echo "fetch-audio-models: $model is already in $destination and matches its pins"
   exit 0
 fi
@@ -146,7 +149,12 @@ fetch() {
   fi
   mv "$partial" "$destination/$name"
 }
-fetch "$config_file" "$config_sha256"
+[[ -z "$config_file" ]] || fetch "$config_file" "$config_sha256"
 fetch "$weights_file" "$weights_sha256"
+case "$task" in
+  "sound event tags") setting=GRPC_ASR_AUDIO_EVENT_MODELS ;;
+  "speaker embeddings") setting=GRPC_ASR_SPEAKER_EMBEDDING_MODELS ;;
+  *) echo "fetch-audio-models: no server setting is known for task '$task'" >&2; exit 1 ;;
+esac
 echo "fetch-audio-models: $model is in $destination; serve it with" \
-  "GRPC_ASR_MODELS_DIR=$models_dir GRPC_ASR_AUDIO_EVENT_MODELS=$model"
+  "GRPC_ASR_MODELS_DIR=$models_dir $setting=$model"

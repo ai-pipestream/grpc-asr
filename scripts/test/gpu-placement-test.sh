@@ -34,9 +34,11 @@
 #      (drm-cycles-ccs in /proc/1/fdinfo) must have advanced during warmup,
 #      so a graph that quietly ran on CPU shows up as either a placement
 #      failure or an idle engine;
-#   5. with GRPC_ASR_AUDIO_EVENT_MODELS set (e.g. "ced-base", downloaded into
-#      <models-dir>/audio/ with scripts/fetch-audio-models.sh), in the same
-#      two boots: each audio model must log that it loaded on
+#   5. with GRPC_ASR_AUDIO_EVENT_MODELS (e.g. "ced-base") or
+#      GRPC_ASR_SPEAKER_EMBEDDING_MODELS (e.g. "ecapa-voxceleb") set, the
+#      models downloaded into <models-dir>/audio/ with
+#      scripts/fetch-audio-models.sh, in the same two boots: each audio
+#      model must log that it loaded on
 #      "OpenVINO GPU (<the card's name>)" with every compute node on the
 #      device, its off-device counter must read 0, and the two boots must
 #      agree.
@@ -73,6 +75,10 @@ base_env=(-e GRPC_ASR_BACKEND=openvino -e GRPC_ASR_OPENVINO_MODE=full
 [ -z "${GRPC_ASR_MODELS:-}" ] || base_env+=(-e "GRPC_ASR_MODELS=$GRPC_ASR_MODELS")
 [ -z "${GRPC_ASR_AUDIO_EVENT_MODELS:-}" ] ||
   base_env+=(-e "GRPC_ASR_AUDIO_EVENT_MODELS=$GRPC_ASR_AUDIO_EVENT_MODELS")
+[ -z "${GRPC_ASR_SPEAKER_EMBEDDING_MODELS:-}" ] ||
+  base_env+=(-e "GRPC_ASR_SPEAKER_EMBEDDING_MODELS=$GRPC_ASR_SPEAKER_EMBEDDING_MODELS")
+audio_models="${GRPC_ASR_AUDIO_EVENT_MODELS:-},${GRPC_ASR_SPEAKER_EMBEDDING_MODELS:-}"
+audio_models=${audio_models//,/ }
 docker volume create "$cache" >/dev/null
 run_args=(--read-only --tmpfs /tmp -v "$models:/models:ro" -v "$cache:/var/cache/openvino")
 
@@ -173,10 +179,10 @@ boot_and_check() {
   # Audio models: on the same device, whole. The line without its warmup
   # time is what the two boots are compared on.
   : > "$work/audio-$pass.txt"
-  if [ -n "${GRPC_ASR_AUDIO_EVENT_MODELS:-}" ]; then
+  if [ -n "${audio_models// /}" ]; then
     grep "^grpc-asr audio model " "$work/boot-$pass.log" || true
     local model line
-    for model in ${GRPC_ASR_AUDIO_EVENT_MODELS//,/ }; do
+    for model in $audio_models; do
       line=$(grep "^grpc-asr audio model loaded: $model (.*) on OpenVINO GPU (" "$work/boot-$pass.log" || true)
       [ -n "$line" ] || fail "boot $pass: audio model $model did not load on the OpenVINO GPU"
       echo "$line" | awk '

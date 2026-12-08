@@ -219,16 +219,20 @@ Config load_config_from_env() {
         configured_string("GRPC_ASR_OPENVINO_CACHE_DIR", config.openvino_cache_dir);
     config.models_dir = configured_string("GRPC_ASR_MODELS_DIR", config.models_dir);
     config.models = configured_list("GRPC_ASR_MODELS", /*allow_empty_env=*/false, "models");
-    config.audio_event_models = configured_list("GRPC_ASR_AUDIO_EVENT_MODELS",
-                                                /*allow_empty_env=*/true, "models");
-    for (size_t i = 0; i < config.audio_event_models.size(); i++) {
-        for (size_t j = 0; j < i; j++) {
-            if (config.audio_event_models[i] == config.audio_event_models[j]) {
-                throw std::invalid_argument("GRPC_ASR_AUDIO_EVENT_MODELS names '" +
-                                            config.audio_event_models[i] + "' twice");
+    const auto audio_model_list = [](const char* name) {
+        std::vector<std::string> ids = configured_list(name, /*allow_empty_env=*/true, "models");
+        for (size_t i = 0; i < ids.size(); i++) {
+            for (size_t j = 0; j < i; j++) {
+                if (ids[i] == ids[j]) {
+                    throw std::invalid_argument(std::string(name) + " names '" + ids[i] +
+                                                "' twice");
+                }
             }
         }
-    }
+        return ids;
+    };
+    config.audio_event_models = audio_model_list("GRPC_ASR_AUDIO_EVENT_MODELS");
+    config.speaker_embedding_models = audio_model_list("GRPC_ASR_SPEAKER_EMBEDDING_MODELS");
     config.concurrency = configured_size("GRPC_ASR_CONCURRENCY", config.concurrency, 1, 64);
     config.warmup = configured_bool("GRPC_ASR_WARMUP", config.warmup);
     config.queue_timeout_seconds = configured_size("GRPC_ASR_QUEUE_TIMEOUT_SECONDS",

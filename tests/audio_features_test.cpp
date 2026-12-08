@@ -15,6 +15,8 @@
 
 #include "fixture.h"
 
+using asr::engine::FbankConfig;
+using asr::engine::FbankFrontend;
 using asr::engine::LogMel;
 using asr::engine::LogMelConfig;
 using asr::engine::LogMelFrontend;
@@ -89,6 +91,49 @@ void verify_against_torchaudio() {
     require(std::abs(mean - -48.601128) <= 0.05, "mean is " + std::to_string(mean));
 }
 
+// The values are speechbrain.lobes.features.Fbank(n_mels=80) from
+// SpeechBrain 1.1.2 on the same signal.
+void verify_fbank_against_speechbrain() {
+    const FbankFrontend frontend(FbankConfig{});
+    const LogMel mel = frontend.compute(synthetic_signal(48000));
+    require(mel.n_mels == 80 && mel.frames == 301,
+            "48000 samples give 80 by 301, got " + std::to_string(mel.n_mels) + " by " +
+                std::to_string(mel.frames));
+
+    struct Golden {
+        size_t mel;
+        size_t frame;
+        double value;
+    };
+    const Golden golden[] = {
+        {0, 0, 3.257827},     {5, 1, -5.798615},    {22, 37, -36.786026}, {63, 299, -22.611919},
+        {79, 300, -2.690321}, {79, 0, -18.729855},  {30, 150, -39.070686}, {11, 100, -46.844193},
+        {0, 150, -46.844193}, {40, 200, -46.844193},
+    };
+    for (const Golden& g : golden) {
+        const double got = mel.at(g.mel, g.frame);
+        require(std::fabs(got - g.value) < 0.01,
+                "filterbank (" + std::to_string(g.mel) + ", " + std::to_string(g.frame) + ") is " +
+                    std::to_string(got) + ", SpeechBrain gives " + std::to_string(g.value));
+    }
+    // The whole spectrogram, so that a filter or a frame that is off
+    // anywhere shows: the sum of SpeechBrain's 24080 values.
+    double sum = 0.0;
+    for (const float value : mel.data) {
+        sum += value;
+    }
+    require(std::fabs(sum - -695808.55) < 25.0,
+            "the filterbank values sum to " + std::to_string(sum) + ", SpeechBrain's to -695808.55");
+
+    require(FbankFrontend(FbankConfig{}).compute(synthetic_signal(100)).frames == 1,
+            "a clip shorter than a hop is one frame");
+    require(throws_invalid_argument([&] { (void)frontend.compute({}); }), "no samples are refused");
+    require(throws_invalid_argument([] { FbankFrontend(FbankConfig{.n_fft = 401}); }),
+            "an odd n_fft is refused");
+    require(throws_invalid_argument([] { FbankFrontend(FbankConfig{.f_max = 9000.0}); }),
+            "f_max above the Nyquist frequency is refused");
+}
+
 void verify_frame_counts() {
     const LogMelFrontend frontend(LogMelConfig{});
     for (const size_t samples : {size_t{257}, size_t{2560}, size_t{14080}, size_t{161920}}) {
@@ -137,6 +182,7 @@ void verify_rejections() {
 int main() {
     try {
         verify_against_torchaudio();
+        verify_fbank_against_speechbrain();
         verify_frame_counts();
         verify_rejections();
     } catch (const std::exception& error) {

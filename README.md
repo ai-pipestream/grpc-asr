@@ -98,7 +98,8 @@ ARM and GPU results must be reported separately from CPU results.
 the first request message carries `TranscribeOptions` (`model`, `language`,
 `task`, `word_timestamps`, `emit_keyframes`, `keyframe_interval_seconds`,
 `emit_document`, `diarize`, `filename`, `window_seconds`, `decoding`,
-`channel_mode`, `remote`, `audio_events`), the rest carry the encoded media as
+`channel_mode`, `remote`, `audio_events`, `speaker_embeddings`), the rest
+carry the encoded media as
 `MediaChunk` messages. Response events arrive in order: `MediaInfo`
 (including `ContainerFamily`), then `PartialSegment` and `FinalSegment`
 events (finals replace partials by index), optional `Keyframe` PNGs, and a
@@ -141,6 +142,23 @@ out than the media states (`SHORTER_THAN_DECLARED`, with both lengths).
   `INVALID_ARGUMENT`, before any media is read: a request for tags is never
   answered with a transcript that silently has none. Not combined with
   `remote`, which decodes no audio here.
+- **Speaker embeddings (`TranscribeOptions.speaker_embeddings`):** a voice
+  print for every stretch of the audio, from a speaker embedding model the
+  server loaded, see [Audio models](#audio-models). The decoded audio is cut
+  into the model's windows (3 s for ECAPA) and each is embedded as it is
+  decoded, so `SpeakerEmbeddingWindow` events (`start_ms`, `end_ms`,
+  `values`, `channel` under `CHANNEL_MODE_PER_CHANNEL`) arrive between the
+  segments while the upload is still in flight. `hop_ms` sets how far apart
+  windows start: the window length by default, so they tile; down to 250 ms
+  for overlapping windows. The audio after the last full window is covered
+  by one more window that ends where the audio does, and audio shorter than
+  a window gives one window as long as the audio. Two windows of one voice
+  have a high cosine similarity and two voices a low one; the values are
+  the model's output, not scaled to unit length. The model embeds whatever
+  a window holds (it does not look for speech first), so use the segments'
+  times or the sound event tags to pick the windows that hold speech.
+  `TranscriptComplete` carries a `SpeakerEmbeddingSummary` (window count,
+  dimensions, hop). The refusals are those of `audio_events`.
 - **Speaker diarization (`diarize`):** asks the decoder for speaker turns;
   mono/mixdown segments carry stream-local `speaker_id` (`S1`, `S2`, ...). A
   model without speaker-turn training never predicts a turn, so everything
@@ -308,6 +326,7 @@ picks a subset, unset discovers all.
 | `GRPC_ASR_MODELS_DIR` | `/models` | read-only weight mount |
 | `GRPC_ASR_MODELS` | discover | comma list of model names to load |
 | `GRPC_ASR_AUDIO_EVENT_MODELS` | *(empty, off)* | comma list of audio event models to load beside Whisper (`ced-tiny`, `ced-mini`, `ced-small`, `ced-base`), on the same device; the first is the default of `TranscribeOptions.audio_events`. Their weights are never in the image: see [Audio models](#audio-models). An unknown id, a missing or unpinned file, or a model whose graph does not run whole on the device stops the boot |
+| `GRPC_ASR_SPEAKER_EMBEDDING_MODELS` | *(empty, off)* | comma list of speaker embedding models to load beside Whisper (`ecapa-voxceleb`), on the same device; the first is the default of `TranscribeOptions.speaker_embeddings`. Same rules as `GRPC_ASR_AUDIO_EVENT_MODELS` |
 | `GRPC_ASR_CONCURRENCY` | `2` | whisper states per model (concurrent transcriptions) |
 | `GRPC_ASR_WARMUP` | `1` | run a 1 s digital-silence inference pass on every pooled whisper state before listening (`0` disables); warmup failures exit non-zero at startup. `0` is refused with `GRPC_ASR_BACKEND=cuda` and with `GRPC_ASR_OPENVINO_MODE=full`, whose placement checks run on this pass |
 | `GRPC_ASR_QUEUE_TIMEOUT_SECONDS` | `1800` | how long a stream waits for a free whisper state before `RESOURCE_EXHAUSTED`; `0` waits as long as the client does |
@@ -343,7 +362,9 @@ HTTP/1.1 listener serving Prometheus text exposition at `GET /metrics`:
   rule for the audio models' graphs; alert on anything above 0),
   `grpc_asr_audio_event_windows_total` and
   `grpc_asr_audio_event_inference_seconds_total` (windows scored and the
-  wall time they took).
+  wall time they took), `grpc_asr_speaker_embedding_windows_total` and
+  `grpc_asr_speaker_embedding_inference_seconds_total` (the same for
+  speaker embeddings).
 - **Active streams & resident media bytes:** `grpc_asr_streams_active`,
   `grpc_asr_upload_bytes_resident`, `grpc_asr_memfd_bytes_resident`.
 - **Latency, throughput & windowing:** `grpc_asr_first_segment_seconds{model,path}`
@@ -369,15 +390,18 @@ HTTP/1.1 listener serving Prometheus text exposition at `GET /metrics`:
 ## Audio models
 
 Besides the transcript, the server can run small audio models over the same
-decoded audio. The first kind is sound event tagging
-(`TranscribeOptions.audio_events`), with the CED models:
+decoded audio. Sound event tagging (`TranscribeOptions.audio_events`,
+models named in `GRPC_ASR_AUDIO_EVENT_MODELS`) runs the CED models, and
+speaker embeddings (`TranscribeOptions.speaker_embeddings`, models named in
+`GRPC_ASR_SPEAKER_EMBEDDING_MODELS`) run SpeechBrain's ECAPA-TDNN:
 
-| Model | Parameters | Weights | Licence | Trained on |
-|---|---|---|---|---|
-| `ced-tiny` | 5.5 M | 22 MB | Apache-2.0 | AudioSet |
-| `ced-mini` | 9.6 M | 39 MB | Apache-2.0 | AudioSet |
-| `ced-small` | 22 M | 87 MB | Apache-2.0 | AudioSet |
-| `ced-base` | 86 M | 343 MB | Apache-2.0 | AudioSet |
+| Model | Produces | Parameters | Weights | Licence | Trained on |
+|---|---|---|---|---|---|
+| `ced-tiny` | sound event tags, 527 classes | 5.5 M | 22 MB | Apache-2.0 | AudioSet |
+| `ced-mini` | sound event tags, 527 classes | 9.6 M | 39 MB | Apache-2.0 | AudioSet |
+| `ced-small` | sound event tags, 527 classes | 22 M | 87 MB | Apache-2.0 | AudioSet |
+| `ced-base` | sound event tags, 527 classes | 86 M | 343 MB | Apache-2.0 | AudioSet |
+| `ecapa-voxceleb` | speaker embedding, 192 values per 3 s | 21 M | 83 MB | Apache-2.0 | VoxCeleb1 and VoxCeleb2 |
 
 **Weights are never shipped.** No image, release or repository of grpc-asr
 contains the weights of an audio model, whatever their licence. The operator
@@ -387,7 +411,9 @@ OK:
 ```bash
 scripts/fetch-audio-models.sh --list
 scripts/fetch-audio-models.sh ced-base ./models   # shows the licence, asks for OK
-GRPC_ASR_MODELS_DIR=./models GRPC_ASR_AUDIO_EVENT_MODELS=ced-base ./build/grpc-asr-server
+scripts/fetch-audio-models.sh ecapa-voxceleb ./models
+GRPC_ASR_MODELS_DIR=./models GRPC_ASR_AUDIO_EVENT_MODELS=ced-base \
+  GRPC_ASR_SPEAKER_EMBEDDING_MODELS=ecapa-voxceleb ./build/grpc-asr-server
 ```
 
 The script downloads from a pinned revision of the publisher's Hugging Face
@@ -403,29 +429,35 @@ is. `--accept-license` answers the prompt for unattended setups and is still
 the operator's acceptance.
 
 **Where they run.** On the device the backend selects, never anywhere else:
-the published safetensors weights are read as they are and the model runs as
-a ggml graph, like Whisper (`cuda`: ggml's CUDA backend on
+the published weights are read as they are (CED's safetensors file; ECAPA's
+PyTorch checkpoint, read as data by a reader that unpickles nothing and
+calls nothing) and the model runs as a ggml graph, like Whisper (`cuda`: ggml's CUDA backend on
 `GRPC_ASR_CUDA_DEVICE`; `openvino`: ggml's OpenVINO backend on
 `GRPC_ASR_OPENVINO_DEVICE`, which needs `GRPC_ASR_OPENVINO_MODE=full`;
-`cpu`: the explicit CPU backend). No ONNX Runtime. A warmup inference at
-startup must run every compute node of the transformer and the classifier
-on that device or the server does not start, and the log says what was
-loaded where:
+`cpu`: the explicit CPU backend). No ONNX Runtime, no PyTorch. A warmup
+inference at startup must run every compute node of the network on that
+device or the server does not start, and the log says what was loaded
+where:
 
 ```text
 grpc-asr audio model loaded: ced-base (sound event tags, 527 classes) on CUDA0 (NVIDIA GeForce RTX 4080 SUPER); weights 327.5 MiB and working memory 4.7 MiB on the device; compute nodes on the device: 301/301; warmup 406ms
 ```
 
-The log-mel front end (an FFT over the window) and the sigmoid over the 527
-outputs run on the CPU, as Whisper's mel front end does.
-`scripts/test/gpu-placement-cuda-test.sh` and
+The front ends (CED's log-mel and the sigmoid over its 527 outputs; ECAPA's
+filterbank and per-window mean normalization) run on the CPU, as Whisper's
+mel front end does. `scripts/test/gpu-placement-cuda-test.sh` and
 `scripts/test/gpu-placement-test.sh` check all of this on a GPU host when
-`GRPC_ASR_AUDIO_EVENT_MODELS` is set. The scores themselves are checked on
-the device against a PyTorch reference by `audio-event-model-cuda-test` (a
-CUDA build on a host with the driver; it fails when the card is gone) and
-`audio-event-model-openvino-test` (an OpenVINO build; the OpenVINO CPU
-device in image builds, `GRPC_ASR_TEST_OPENVINO_DEVICE=GPU` on a host with
-the card).
+`GRPC_ASR_AUDIO_EVENT_MODELS` or `GRPC_ASR_SPEAKER_EMBEDDING_MODELS` is
+set. The outputs themselves are checked on the device against a PyTorch
+reference by `audio-event-model-cuda-test` and
+`speaker-embedding-model-cuda-test` (a CUDA build on a host with the
+driver; they fail when the card is gone) and
+`audio-event-model-openvino-test` and
+`speaker-embedding-model-openvino-test` (an OpenVINO build; the OpenVINO
+CPU device in image builds, `GRPC_ASR_TEST_OPENVINO_DEVICE=GPU` on a host
+with the card). A GPU computes these networks in 16-bit floats, so an
+embedding there is the reference's to a cosine of 0.9999, not to the last
+digit; on the CPU backend it is the reference's to 0.0005 per value.
 
 ## Docker
 

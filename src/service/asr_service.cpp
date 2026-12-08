@@ -16,6 +16,7 @@
 #include "cancellation.h"
 #include "document/document_fold.h"
 #include "engine/audio_event_tagger.h"
+#include "engine/speaker_embedder.h"
 #include "engine/docling_asr_options.h"
 #include "engine/remote_engine.h"
 #include "engine/remote_options.h"
@@ -221,6 +222,9 @@ struct PreparedCall {
     // for.
     engine::AudioEventModel* audio_event_model = nullptr;
     engine::AudioEventSettings audio_event_settings;
+    // The same for TranscribeOptions.speaker_embeddings.
+    engine::SpeakerEmbeddingModel* speaker_model = nullptr;
+    engine::SpeakerEmbeddingSettings speaker_settings;
 };
 
 // Sound event tagging for one stream: taps the PCM each transcription pulls,
@@ -289,6 +293,93 @@ class AudioEventRun {
     std::vector<std::unique_ptr<engine::AudioEventTagger>> taggers_;
 };
 
+// Speaker embeddings for one stream, tapped from the PCM the same way: one
+// embedder per channel, its windows leaving on the stream between the
+// segments.
+class SpeakerEmbeddingRun {
+  public:
+    SpeakerEmbeddingRun(const PreparedCall& call, LockedWriter& writer)
+        : model_(call.speaker_model), settings_(call.speaker_settings), writer_(writer) {}
+
+    // `read` itself when embedding is off; otherwise a reader that hands on
+    // exactly what `read` returns and feeds the same samples to an
+    // embedder.
+    engine::Transcriber::PcmRead tap(engine::Transcriber::PcmRead read,
+                                     std::optional<uint32_t> channel) {
+        if (model_ == nullptr) {
+            return read;
+        }
+        engine::SpeakerEmbedder* embedder = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            embedders_.push_back(std::make_unique<engine::SpeakerEmbedder>(
+                *model_, settings_, channel, [this](const asrv1::SpeakerEmbeddingWindow& window) {
+                    asrv1::TranscribeResponse response;
+                    *response.mutable_speaker_embedding() = window;
+                    return writer_.write(response);
+                }));
+            embedder = embedders_.back().get();
+        }
+        return [read = std::move(read), embedder](float* out, size_t max_samples) {
+            const size_t got = read(out, max_samples);
+            if (got > 0) {
+                embedder->feed({out, got});
+            }
+            return got;
+        };
+    }
+
+    // Every channel's audio has ended: embeds the end of each channel that
+    // its full windows left uncovered and writes the totals to the trailer.
+    // Returns false when the client went away meanwhile.
+    bool finish(asrv1::TranscriptComplete* complete) {
+        if (model_ == nullptr) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        engine::SpeakerEmbeddingTotals totals;
+        for (const std::unique_ptr<engine::SpeakerEmbedder>& embedder : embedders_) {
+            embedder->finish();
+            if (embedder->stopped()) {
+                return false;
+            }
+            totals.merge(embedder->totals());
+        }
+        totals.fill(*model_, settings_, complete->mutable_speaker_embedding_summary());
+        return true;
+    }
+
+  private:
+    engine::SpeakerEmbeddingModel* model_;
+    engine::SpeakerEmbeddingSettings settings_;
+    LockedWriter& writer_;
+    std::mutex mutex_;
+    std::vector<std::unique_ptr<engine::SpeakerEmbedder>> embedders_;
+};
+
+// Everything that listens to a stream's decoded audio beside the
+// transcription: the audio is decoded once and each model hears the same
+// samples the transcript is made from.
+class AudioTaps {
+  public:
+    AudioTaps(const PreparedCall& call, LockedWriter& writer)
+        : events_(call, writer), speakers_(call, writer) {}
+
+    engine::Transcriber::PcmRead tap(engine::Transcriber::PcmRead read,
+                                     std::optional<uint32_t> channel) {
+        return speakers_.tap(events_.tap(std::move(read), channel), channel);
+    }
+
+    // The audio has ended; false when the client went away meanwhile.
+    bool finish(asrv1::TranscriptComplete* complete) {
+        return events_.finish(complete) && speakers_.finish(complete);
+    }
+
+  private:
+    AudioEventRun events_;
+    SpeakerEmbeddingRun speakers_;
+};
+
 grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                             const PreparedCall& call, media::ByteStream& upload,
                             LockedWriter& writer, std::atomic<long>& audio_ms,
@@ -327,7 +418,7 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                                        std::chrono::seconds(config_.queue_timeout_seconds));
     };
     auto gone = [&] { return upload.is_aborted() || stop.stop_requested(); };
-    AudioEventRun audio_events(call, writer);
+    AudioTaps audio_taps(call, writer);
     const grpc::Status cancelled{grpc::StatusCode::CANCELLED,
                                  "the stream went away mid-transcription"};
 
@@ -468,7 +559,7 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                 engine::ModelPool::Lease lease = acquire_state(stop);
                 result = engine::Transcriber::run(
                     lease.context(), lease.state(), base_engine_options,
-                    audio_events.tap(
+                    audio_taps.tap(
                         [&](float* out, size_t max_samples) {
                             return decoder.read(out, max_samples);
                         },
@@ -542,7 +633,7 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                                 std::vector<float> interleaved;
                                 ch_results[ch] = engine::Transcriber::run(
                                     lease.context(), lease.state(), ch_opts,
-                                    audio_events.tap(
+                                    audio_taps.tap(
                                         [&](float* out, size_t max_samples) -> size_t {
                                             interleaved.resize(max_samples * channels);
                                             const size_t frames = ch_decoder.read_frames(
@@ -634,7 +725,7 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                 try {
                     result = engine::Transcriber::run(
                         lease->context(), lease->state(), base_engine_options,
-                        audio_events.tap(
+                        audio_taps.tap(
                             [&](float* out, size_t max_samples) {
                                 return demux.read_audio(out, max_samples);
                             },
@@ -757,7 +848,7 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                     demux.open_audio(stop);
                     result = engine::Transcriber::run(
                         lease->context(), lease->state(), base_engine_options,
-                        audio_events.tap(
+                        audio_taps.tap(
                             [&](float* out, size_t max_samples) {
                                 return demux.read_audio(out, max_samples);
                             },
@@ -800,7 +891,7 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                                     ch_opts.channel = ch;
                                     ch_results[ch] = engine::Transcriber::run(
                                         lease->context(), lease->state(), ch_opts,
-                                        audio_events.tap(
+                                        audio_taps.tap(
                                             [&](float* out, size_t max_samples) {
                                                 return ch_demux.read_audio(out, max_samples);
                                             },
@@ -868,9 +959,9 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
 
         asrv1::TranscribeResponse trailer;
         asrv1::TranscriptComplete* complete = trailer.mutable_complete();
-        // The last, shorter window of each channel is tagged here, before
-        // the Document and the trailer: the audio has ended.
-        if (!audio_events.finish(complete)) {
+        // The last window of each channel is tagged and embedded here,
+        // before the Document and the trailer: the audio has ended.
+        if (!audio_taps.finish(complete)) {
             telemetry->result = StreamEndResult::kCancelled;
             return cancelled;
         }
@@ -1029,6 +1120,12 @@ grpc::Status AsrServiceImpl::Transcribe(
                        "TranscribeOptions.audio_events cannot be combined with remote: a "
                        "remote transcription decodes no audio on this server to tag"});
     }
+    if (options.has_remote() && options.has_speaker_embeddings()) {
+        return reject(StreamEndResult::kInvalidMedia,
+                      {grpc::StatusCode::INVALID_ARGUMENT,
+                       "TranscribeOptions.speaker_embeddings cannot be combined with remote: a "
+                       "remote transcription decodes no audio on this server to embed"});
+    }
     if (options.has_remote()) {
         if (grpc::Status status = engine::validate_remote_options(options.remote()); !status.ok()) {
             return reject(StreamEndResult::kInvalidMedia, std::move(status));
@@ -1115,6 +1212,31 @@ grpc::Status AsrServiceImpl::Transcribe(
         if (const auto problem = engine::parse_audio_event_options(
                 options.audio_events(), call.audio_event_model->labels().size(),
                 &call.audio_event_settings);
+            problem.has_value()) {
+            return reject(StreamEndResult::kInvalidMedia,
+                          {grpc::StatusCode::INVALID_ARGUMENT, *problem});
+        }
+    }
+
+    if (options.has_speaker_embeddings()) {
+        // The same rule: embeddings or an error, before any media is read.
+        const std::string& wanted = options.speaker_embeddings().model();
+        call.speaker_model = audio_models_.speaker_model(wanted);
+        if (call.speaker_model == nullptr) {
+            if (audio_models_.speaker_model("") == nullptr) {
+                return reject(StreamEndResult::kInvalidMedia,
+                              {grpc::StatusCode::FAILED_PRECONDITION,
+                               "TranscribeOptions.speaker_embeddings: this server loaded no "
+                               "speaker embedding model (GRPC_ASR_SPEAKER_EMBEDDING_MODELS is "
+                               "empty)"});
+            }
+            return reject(StreamEndResult::kInvalidMedia,
+                          {grpc::StatusCode::INVALID_ARGUMENT,
+                           "speaker embedding model '" + wanted + "' is not loaded (loaded: " +
+                               audio_models_.speaker_model_ids() + ")"});
+        }
+        if (const auto problem = engine::parse_speaker_embedding_options(
+                options.speaker_embeddings(), *call.speaker_model, &call.speaker_settings);
             problem.has_value()) {
             return reject(StreamEndResult::kInvalidMedia,
                           {grpc::StatusCode::INVALID_ARGUMENT, *problem});
