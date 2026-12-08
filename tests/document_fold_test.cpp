@@ -141,9 +141,26 @@ void verify_fold() {
     require(first.orig() == " And so my fellow Americans", "orig keeps the verbatim text");
     require(first.text() == "And so my fellow Americans", "text is trimmed");
     require(first.source_size() == 2, "track + collector sources");
+    // Schema 1.13.0 (gRParse #551): the times are presence-tracked. A segment
+    // at the origin sets start_time to 0, which is a timing, not unset.
+    require(first.source(0).track().has_start_time() &&
+                first.source(0).track().has_end_time(),
+            "a timed segment at 0 keeps both times present");
     require(first.source(0).track().start_time() == 0.0 &&
                 first.source(0).track().end_time() == 5.0,
             "track range in seconds");
+    {
+        docv1::TrackSource round_trip;
+        require(round_trip.ParseFromString(first.source(0).track().SerializeAsString()) &&
+                    round_trip.has_start_time() && round_trip.start_time() == 0.0,
+                "a set 0 start_time survives the wire");
+        docv1::TrackSource untimed;
+        untimed.set_voice("Ann");
+        docv1::TrackSource untimed_back;
+        require(untimed_back.ParseFromString(untimed.SerializeAsString()) &&
+                    !untimed_back.has_start_time() && !untimed_back.has_end_time(),
+                "an untimed TrackSource reads back unset, not 0");
+    }
     const docv1::CollectorSource& collector = first.source(1).collector();
     require(collector.collector() == "asr" && collector.model() == "tiny.en" &&
                 collector.version() == "1.2.3",
@@ -176,7 +193,9 @@ void verify_fold() {
                 picture.image().size().width() == 640.0 &&
                 picture.image().size().height() == 360.0,
             "image ref carries the frame facts");
-    require(picture.source_size() == 2 && picture.source(0).track().start_time() == 5.0 &&
+    require(picture.source_size() == 2 && picture.source(0).track().has_start_time() &&
+                picture.source(0).track().has_end_time() &&
+                picture.source(0).track().start_time() == 5.0 &&
                 picture.source(0).track().end_time() == 5.001,
             "keyframe track keeps the 1 ms zero-duration epsilon the validator wants");
     require(picture.prov_size() == 1 && picture.prov(0).time().start_ms() == 5000.0 &&
