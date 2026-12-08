@@ -21,7 +21,15 @@ namespace {
 // tagging", arXiv 2308.11957): ViT audio taggers over 64-bin log-mel
 // patches, 527 AudioSet classes. Weights Apache-2.0 (model cards of
 // mispeech/ced-*), trained on AudioSet.
-constexpr std::array<AudioModelCatalogEntry, 4> kCatalog{{
+//
+// ECAPA-TDNN (Desplanques et al., "ECAPA-TDNN: Emphasized Channel
+// Attention, Propagation and Aggregation in TDNN Based Speaker
+// Verification", arXiv 2005.07143) as trained and published by SpeechBrain:
+// a 192-value speaker embedding from 80 mel bands. Weights Apache-2.0
+// (model card of speechbrain/spkrec-ecapa-voxceleb), trained on VoxCeleb1
+// and VoxCeleb2. The file is a PyTorch checkpoint, read as data only
+// (src/engine/torch_checkpoint.h).
+constexpr std::array<AudioModelCatalogEntry, 5> kCatalog{{
     {
         .id = "ced-tiny",
         .task = AudioModelTask::kEventTags,
@@ -73,6 +81,19 @@ constexpr std::array<AudioModelCatalogEntry, 4> kCatalog{{
         .license = "Apache-2.0",
         .non_commercial = false,
         .training_data = "AudioSet",
+    },
+    {
+        .id = "ecapa-voxceleb",
+        .task = AudioModelTask::kSpeakerEmbedding,
+        .repository = "speechbrain/spkrec-ecapa-voxceleb",
+        .revision = "0f99f2d0ebe89ac095bcc5903c4dd8f72b367286",
+        .weights_file = "embedding_model.ckpt",
+        .weights_sha256 = "0575cb64845e6b9a10db9bcb74d5ac32b326b8dc90352671d345e2ee3d0126a2",
+        .config_file = "",
+        .config_sha256 = "",
+        .license = "Apache-2.0",
+        .non_commercial = false,
+        .training_data = "VoxCeleb1 and VoxCeleb2",
     },
 }};
 

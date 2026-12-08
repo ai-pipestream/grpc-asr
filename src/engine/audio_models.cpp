@@ -13,18 +13,22 @@ namespace asrv1 = ai::pipestream::asr::v1;
 namespace {
 
 constexpr std::string_view kFetchScript = "scripts/fetch-audio-models.sh";
+constexpr std::string_view kEventSetting = "GRPC_ASR_AUDIO_EVENT_MODELS";
+constexpr std::string_view kSpeakerSetting = "GRPC_ASR_SPEAKER_EMBEDDING_MODELS";
 
 double mebibytes(uint64_t bytes) {
     return static_cast<double>(bytes) / (1024.0 * 1024.0);
 }
 
 // The file must be the pinned one: what the server says about a model's
-// origin and licence is only true of those bytes.
+// origin and licence is only true of those bytes. `setting` is the
+// environment variable that named the model.
 void require_pinned(const std::string& path, std::string_view expected,
-                    const AudioModelCatalogEntry& entry, const std::string& models_dir) {
+                    const AudioModelCatalogEntry& entry, const std::string& models_dir,
+                    std::string_view setting) {
     if (!std::filesystem::is_regular_file(path)) {
         throw std::invalid_argument(
-            "GRPC_ASR_AUDIO_EVENT_MODELS: model '" + std::string(entry.id) + "' has no file at " +
+            std::string(setting) + ": model '" + std::string(entry.id) + "' has no file at " +
             path + ". Its weights are not part of this image: download them from " +
             entry.source_url() + " with " + std::string(kFetchScript) + " " +
             std::string(entry.id) + " " + models_dir + ", which shows the licence (" +
@@ -33,17 +37,100 @@ void require_pinned(const std::string& path, std::string_view expected,
     const std::string actual = sha256_file_hex(path);
     if (actual != expected) {
         throw std::invalid_argument(
-            "GRPC_ASR_AUDIO_EVENT_MODELS: " + path + " is not the file this build pins for '" +
+            std::string(setting) + ": " + path + " is not the file this build pins for '" +
             std::string(entry.id) + "' (sha256 " + actual + ", expected " + std::string(expected) +
             " from " + entry.source_url() + "); download it again with " +
             std::string(kFetchScript));
     }
 }
 
+// The catalogue entry of a configured id, which must be a model of `task`.
+const AudioModelCatalogEntry& known_model(const std::string& id, AudioModelTask task,
+                                          std::string_view setting, std::string_view kind) {
+    const AudioModelCatalogEntry* entry = find_audio_model(id);
+    if (entry == nullptr || entry->task != task) {
+        throw std::invalid_argument(std::string(setting) + ": '" + id + "' is not " +
+                                    std::string(kind) + " this build knows (known: " +
+                                    audio_model_ids(task) + ")");
+    }
+    return *entry;
+}
+
+// The path of the entry's weights, and of its config when it has one
+// (else empty), both checked against their pins.
+struct PinnedFiles {
+    std::string weights;
+    std::string config;
+};
+
+PinnedFiles pinned_files(const AudioModelCatalogEntry& entry, const std::string& models_dir,
+                         std::string_view setting) {
+    const std::filesystem::path dir = audio_model_dir(models_dir, entry.id);
+    PinnedFiles files;
+    files.weights = (dir / entry.weights_file).string();
+    require_pinned(files.weights, entry.weights_sha256, entry, models_dir, setting);
+    if (!entry.config_file.empty()) {
+        files.config = (dir / entry.config_file).string();
+        require_pinned(files.config, entry.config_sha256, entry, models_dir, setting);
+    }
+    return files;
+}
+
+void print_licence(const AudioModelCatalogEntry& entry) {
+    std::println("grpc-asr audio model licence: {} weights are {}{} from {} (sha256 {}), "
+                 "downloaded by the operator, never part of this image",
+                 entry.id, entry.license, entry.non_commercial ? " (non-commercial use only)" : "",
+                 entry.source_url(), entry.weights_sha256);
+}
+
+template <typename Loaded>
+auto* find_loaded(const std::vector<Loaded>& models, std::string_view id) {
+    if (id.empty()) {
+        return models.empty() ? nullptr : models.front().model.get();
+    }
+    for (const Loaded& loaded : models) {
+        if (loaded.catalog->id == id) {
+            return loaded.model.get();
+        }
+    }
+    return static_cast<decltype(models.front().model.get())>(nullptr);
+}
+
+template <typename Loaded>
+std::string loaded_ids(const std::vector<Loaded>& models) {
+    std::string ids;
+    for (const Loaded& loaded : models) {
+        ids += (ids.empty() ? "" : ", ") + std::string(loaded.catalog->id);
+    }
+    return ids;
+}
+
+// What every audio model reports about itself in GetServiceInfo.
+template <typename Model>
+asrv1::AudioModelInfo* describe_model(const AudioModelCatalogEntry& catalog, const Model& model,
+                                      asrv1::AudioModelTask task,
+                                      asrv1::GetServiceInfoResponse* response) {
+    asrv1::AudioModelInfo* info = response->add_audio_models();
+    info->set_id(std::string(catalog.id));
+    info->set_task(task);
+    info->set_device(model.device_label());
+    info->set_weights_bytes(model.weights_bytes());
+    info->set_compute_bytes(model.compute_bytes());
+    info->set_compute_nodes(static_cast<uint32_t>(model.warmup_placement().compute_nodes));
+    info->set_compute_nodes_on_device(static_cast<uint32_t>(model.warmup_placement().on_device));
+    info->set_license(std::string(catalog.license));
+    info->set_non_commercial(catalog.non_commercial);
+    info->set_source_url(catalog.source_url());
+    info->set_weights_sha256(std::string(catalog.weights_sha256));
+    info->set_window_ms(
+        static_cast<uint32_t>(model.window_samples() * 1000ULL / model.sample_rate()));
+    return info;
+}
+
 }  // namespace
 
 AudioModels::AudioModels(const Config& config, const ModelPool& pool) {
-    if (config.audio_event_models.empty()) {
+    if (config.audio_event_models.empty() && config.speaker_embedding_models.empty()) {
         return;
     }
     AudioModelDevice device;
@@ -55,28 +142,22 @@ AudioModels::AudioModels(const Config& config, const ModelPool& pool) {
         // starts no ggml device; there is nothing for a ggml graph to run
         // on but the CPU, which nobody asked for.
         throw std::invalid_argument(
-            "GRPC_ASR_AUDIO_EVENT_MODELS needs GRPC_ASR_OPENVINO_MODE=full under "
-            "GRPC_ASR_BACKEND=openvino: the encoder mode has no OpenVINO device for an audio "
-            "model's graph, and nothing runs on the CPU instead");
+            std::string(config.audio_event_models.empty() ? kSpeakerSetting : kEventSetting) +
+            " needs GRPC_ASR_OPENVINO_MODE=full under GRPC_ASR_BACKEND=openvino: the encoder "
+            "mode has no OpenVINO device for an audio model's graph, and nothing runs on the "
+            "CPU instead");
     }
+    const int threads = static_cast<int>(config.threads);
 
     for (const std::string& id : config.audio_event_models) {
-        const AudioModelCatalogEntry* entry = find_audio_model(id);
-        if (entry == nullptr || entry->task != AudioModelTask::kEventTags) {
-            throw std::invalid_argument("GRPC_ASR_AUDIO_EVENT_MODELS: '" + id +
-                                        "' is not an audio event model this build knows (known: " +
-                                        audio_model_ids(AudioModelTask::kEventTags) + ")");
-        }
-        const std::filesystem::path dir = audio_model_dir(config.models_dir, id);
-        const std::string weights = (dir / entry->weights_file).string();
-        const std::string model_config = (dir / entry->config_file).string();
-        require_pinned(weights, entry->weights_sha256, *entry, config.models_dir);
-        require_pinned(model_config, entry->config_sha256, *entry, config.models_dir);
+        const AudioModelCatalogEntry& entry =
+            known_model(id, AudioModelTask::kEventTags, kEventSetting, "an audio event model");
+        const PinnedFiles files = pinned_files(entry, config.models_dir, kEventSetting);
 
-        Loaded loaded;
-        loaded.catalog = entry;
-        loaded.model = std::make_unique<AudioEventModel>(id, weights, model_config, device,
-                                                         static_cast<int>(config.threads));
+        Loaded<AudioEventModel> loaded;
+        loaded.catalog = &entry;
+        loaded.model =
+            std::make_unique<AudioEventModel>(id, files.weights, files.config, device, threads);
         const AudioEventModel& model = *loaded.model;
         std::println("grpc-asr audio model loaded: {} (sound event tags, {} classes) on {}; "
                      "weights {:.1f} MiB and working memory {:.1f} MiB on the device; compute "
@@ -85,53 +166,58 @@ AudioModels::AudioModels(const Config& config, const ModelPool& pool) {
                      mebibytes(model.weights_bytes()), mebibytes(model.compute_bytes()),
                      model.warmup_placement().on_device, model.warmup_placement().compute_nodes,
                      model.warmup_ms());
-        std::println("grpc-asr audio model licence: {} weights are {}{} from {} (sha256 {}), "
-                     "downloaded by the operator, never part of this image",
-                     id, entry->license, entry->non_commercial ? " (non-commercial use only)" : "",
-                     entry->source_url(), entry->weights_sha256);
+        print_licence(entry);
         event_models_.push_back(std::move(loaded));
+    }
+
+    for (const std::string& id : config.speaker_embedding_models) {
+        const AudioModelCatalogEntry& entry = known_model(
+            id, AudioModelTask::kSpeakerEmbedding, kSpeakerSetting, "a speaker embedding model");
+        const PinnedFiles files = pinned_files(entry, config.models_dir, kSpeakerSetting);
+
+        Loaded<SpeakerEmbeddingModel> loaded;
+        loaded.catalog = &entry;
+        loaded.model = std::make_unique<SpeakerEmbeddingModel>(id, files.weights, device, threads);
+        const SpeakerEmbeddingModel& model = *loaded.model;
+        std::println("grpc-asr audio model loaded: {} (speaker embeddings, {} values) on {}; "
+                     "weights {:.1f} MiB and working memory {:.1f} MiB on the device; compute "
+                     "nodes on the device: {}/{}; warmup {}ms",
+                     id, model.dimensions(), model.device_label(),
+                     mebibytes(model.weights_bytes()), mebibytes(model.compute_bytes()),
+                     model.warmup_placement().on_device, model.warmup_placement().compute_nodes,
+                     model.warmup_ms());
+        print_licence(entry);
+        speaker_models_.push_back(std::move(loaded));
     }
 }
 
 AudioModels::~AudioModels() = default;
 
 AudioEventModel* AudioModels::event_model(std::string_view id) const {
-    if (id.empty()) {
-        return event_models_.empty() ? nullptr : event_models_.front().model.get();
-    }
-    for (const Loaded& loaded : event_models_) {
-        if (loaded.catalog->id == id) {
-            return loaded.model.get();
-        }
-    }
-    return nullptr;
+    return find_loaded(event_models_, id);
 }
 
 std::string AudioModels::event_model_ids() const {
-    std::string ids;
-    for (const Loaded& loaded : event_models_) {
-        ids += (ids.empty() ? "" : ", ") + std::string(loaded.catalog->id);
-    }
-    return ids;
+    return loaded_ids(event_models_);
+}
+
+SpeakerEmbeddingModel* AudioModels::speaker_model(std::string_view id) const {
+    return find_loaded(speaker_models_, id);
+}
+
+std::string AudioModels::speaker_model_ids() const {
+    return loaded_ids(speaker_models_);
 }
 
 void AudioModels::describe(asrv1::GetServiceInfoResponse* response) const {
-    for (const Loaded& loaded : event_models_) {
-        const AudioEventModel& model = *loaded.model;
-        asrv1::AudioModelInfo* info = response->add_audio_models();
-        info->set_id(std::string(loaded.catalog->id));
-        info->set_task(asrv1::AUDIO_MODEL_TASK_EVENT_TAGS);
-        info->set_device(model.device_label());
-        info->set_weights_bytes(model.weights_bytes());
-        info->set_compute_bytes(model.compute_bytes());
-        info->set_compute_nodes(static_cast<uint32_t>(model.warmup_placement().compute_nodes));
-        info->set_compute_nodes_on_device(
-            static_cast<uint32_t>(model.warmup_placement().on_device));
-        info->set_license(std::string(loaded.catalog->license));
-        info->set_non_commercial(loaded.catalog->non_commercial);
-        info->set_source_url(loaded.catalog->source_url());
-        info->set_weights_sha256(std::string(loaded.catalog->weights_sha256));
-        info->set_class_count(static_cast<uint32_t>(model.labels().size()));
+    for (const auto& loaded : event_models_) {
+        describe_model(*loaded.catalog, *loaded.model, asrv1::AUDIO_MODEL_TASK_EVENT_TAGS, response)
+            ->set_class_count(static_cast<uint32_t>(loaded.model->labels().size()));
+    }
+    for (const auto& loaded : speaker_models_) {
+        describe_model(*loaded.catalog, *loaded.model, asrv1::AUDIO_MODEL_TASK_SPEAKER_EMBEDDING,
+                       response)
+            ->set_embedding_dimensions(static_cast<uint32_t>(loaded.model->dimensions()));
     }
 }
 

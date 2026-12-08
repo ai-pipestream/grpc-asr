@@ -23,6 +23,8 @@ services:
       # Sound event tagging is off unless a model is named here and its
       # weights were downloaded with scripts/fetch-audio-models.sh.
       GRPC_ASR_AUDIO_EVENT_MODELS: ${GRPC_ASR_AUDIO_EVENT_MODELS:-}
+      # Speaker embeddings, under the same rule.
+      GRPC_ASR_SPEAKER_EMBEDDING_MODELS: ${GRPC_ASR_SPEAKER_EMBEDDING_MODELS:-}
       GRPC_ASR_WORKER_TARGET: ${GRPC_ASR_WORKER_TARGET:-}
       GRPC_ASR_STREAM_BACKEND: ${GRPC_ASR_STREAM_BACKEND:-whisper}
       GRPC_ASR_STREAM_MODEL: ${GRPC_ASR_STREAM_MODEL:-tiny.en}

@@ -127,6 +127,11 @@ void AsrDocumentFold::consume(const asrv1::TranscribeResponse& event) {
             // schema has no typed slot for them yet, and they are not
             // squeezed into custom_fields or a text item to pretend it has.
             return;
+        case asrv1::TranscribeResponse::kSpeakerEmbedding:
+            // Speaker embeddings stay on the typed stream too
+            // (SpeakerEmbeddingWindow), for the same reason: a vector of
+            // floats has no typed slot in the vendored Document schema.
+            return;
         case asrv1::TranscribeResponse::kPartialSegment:
         case asrv1::TranscribeResponse::kDocument:
         case asrv1::TranscribeResponse::EVENT_NOT_SET:

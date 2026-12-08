@@ -176,4 +176,152 @@ LogMel LogMelFrontend::compute(std::span<const float> pcm) const {
     return mel;
 }
 
+FbankFrontend::FbankFrontend(const FbankConfig& config) : config_(config) {
+    const size_t n_fft = config_.n_fft;
+    if (n_fft < 4 || n_fft > 65536 || n_fft % 2 != 0) {
+        throw std::invalid_argument("filterbank front end: n_fft must be even and in [4, 65536], "
+                                    "got " + std::to_string(n_fft));
+    }
+    if (config_.hop == 0 || config_.n_mels == 0 || config_.sample_rate == 0) {
+        throw std::invalid_argument("filterbank front end: hop, n_mels and sample_rate must be set");
+    }
+    const double nyquist = static_cast<double>(config_.sample_rate) / 2.0;
+    if (!(config_.f_min >= 0.0) || !(config_.f_max > config_.f_min) || config_.f_max > nyquist) {
+        throw std::invalid_argument("filterbank front end: need 0 <= f_min < f_max <= " +
+                                    std::to_string(nyquist) + " Hz");
+    }
+
+    const double two_pi = 2.0 * std::numbers::pi;
+    window_.resize(n_fft);
+    cos_.resize(n_fft);
+    sin_.resize(n_fft);
+    for (size_t i = 0; i < n_fft; i++) {
+        const double angle = two_pi * static_cast<double>(i) / static_cast<double>(n_fft);
+        // torch.hamming_window(n_fft), periodic.
+        window_[i] = 0.54 - 0.46 * std::cos(angle);
+        cos_[i] = std::cos(angle);
+        sin_[i] = std::sin(angle);
+    }
+
+    // n_mels + 2 points evenly spaced in mel; filter m is centred on point
+    // m + 1 and falls to zero one band away on either side, the band being
+    // the distance to point m. The bins are those of the transform up to
+    // half the sample rate.
+    const size_t bins = n_fft / 2 + 1;
+    const double mel_min = hz_to_mel(config_.f_min);
+    const double mel_max = hz_to_mel(config_.f_max);
+    const auto point = [&](size_t index) {
+        return mel_to_hz(mel_min + (mel_max - mel_min) * static_cast<double>(index) /
+                                       static_cast<double>(config_.n_mels + 1));
+    };
+    filters_.resize(config_.n_mels);
+    for (size_t m = 0; m < config_.n_mels; m++) {
+        const double centre = point(m + 1);
+        const double band = centre - point(m);
+        Filter& filter = filters_[m];
+        bool started = false;
+        for (size_t bin = 0; bin < bins; bin++) {
+            const double hz = nyquist * static_cast<double>(bin) / static_cast<double>(bins - 1);
+            const double slope = (hz - centre) / band;
+            const double weight = std::max(0.0, std::min(slope + 1.0, 1.0 - slope));
+            if (weight > 0.0) {
+                if (!started) {
+                    filter.first_bin = bin;
+                    started = true;
+                }
+                filter.weights.resize(bin - filter.first_bin + 1, 0.0f);
+                filter.weights.back() = static_cast<float>(weight);
+            }
+        }
+    }
+}
+
+void FbankFrontend::power_spectrum(std::span<const double> frame, std::span<double> power) const {
+    // A mixed-radix transform: n points are p interleaved sequences of
+    // n / p points, p the smallest prime factor of n, each transformed the
+    // same way and combined with n * p multiplications. 400 points are
+    // 2 * 2 * 2 * 2 * 5 * 5.
+    const size_t n_fft = config_.n_fft;
+    struct Complex {
+        double re = 0.0;
+        double im = 0.0;
+    };
+    std::vector<Complex> scratch;
+    const auto transform = [&](auto&& self, const double* in, size_t stride, size_t n,
+                               Complex* out) -> void {
+        if (n == 1) {
+            out[0] = {in[0], 0.0};
+            return;
+        }
+        size_t p = 2;
+        while (n % p != 0) {
+            p++;
+        }
+        const size_t m = n / p;
+        std::vector<Complex> parts(n);
+        for (size_t r = 0; r < p; r++) {
+            self(self, in + r * stride, stride * p, m, parts.data() + r * m);
+        }
+        // out[k] = sum over r of exp(-2 pi i r k / n) * parts[r][k mod m].
+        const size_t step = n_fft / n;
+        for (size_t k = 0; k < n; k++) {
+            Complex sum;
+            for (size_t r = 0; r < p; r++) {
+                const size_t turn = (r * k % n) * step;
+                const Complex& part = parts[r * m + k % m];
+                sum.re += part.re * cos_[turn] + part.im * sin_[turn];
+                sum.im += part.im * cos_[turn] - part.re * sin_[turn];
+            }
+            out[k] = sum;
+        }
+    };
+    scratch.resize(n_fft);
+    transform(transform, frame.data(), 1, n_fft, scratch.data());
+    for (size_t bin = 0; bin < power.size(); bin++) {
+        power[bin] = scratch[bin].re * scratch[bin].re + scratch[bin].im * scratch[bin].im;
+    }
+}
+
+LogMel FbankFrontend::compute(std::span<const float> pcm) const {
+    if (pcm.empty()) {
+        throw std::invalid_argument("filterbank front end: no samples");
+    }
+    const size_t n_fft = config_.n_fft;
+    const size_t half = n_fft / 2;
+    LogMel mel;
+    mel.n_mels = config_.n_mels;
+    mel.frames = 1 + pcm.size() / config_.hop;
+    mel.data.resize(mel.n_mels * mel.frames);
+
+    std::vector<double> frame(n_fft);
+    std::vector<double> power(half + 1);
+    float loudest = -std::numeric_limits<float>::infinity();
+    for (size_t index = 0; index < mel.frames; index++) {
+        // Centered: frame `index` starts half a window before sample
+        // index * hop, and what lies outside the clip is zero.
+        const size_t start = index * config_.hop;
+        for (size_t i = 0; i < n_fft; i++) {
+            const size_t position = start + i;
+            const bool inside = position >= half && position - half < pcm.size();
+            frame[i] = inside ? static_cast<double>(pcm[position - half]) * window_[i] : 0.0;
+        }
+        power_spectrum(frame, power);
+        for (size_t m = 0; m < mel.n_mels; m++) {
+            const Filter& filter = filters_[m];
+            double energy = 0.0;
+            for (size_t i = 0; i < filter.weights.size(); i++) {
+                energy += power[filter.first_bin + i] * static_cast<double>(filter.weights[i]);
+            }
+            const float db = static_cast<float>(10.0 * std::log10(std::max(energy, 1e-10)));
+            mel.data[m * mel.frames + index] = db;
+            loudest = std::max(loudest, db);
+        }
+    }
+    const float floor = loudest - static_cast<float>(config_.top_db);
+    for (float& value : mel.data) {
+        value = std::max(value, floor);
+    }
+    return mel;
+}
+
 }  // namespace asr::engine

@@ -8,8 +8,6 @@
 #include <limits>
 #include <mutex>
 #include <optional>
-#include <print>
-#include <set>
 #include <stdexcept>
 
 #include "engine/audio_features.h"
@@ -175,9 +173,8 @@ struct AudioEventModel::Impl {
         ggml_tensor* fc2_b = nullptr;
     };
 
-    struct Graph {
-        ggml_context* ctx = nullptr;
-        ggml_cgraph* graph = nullptr;
+    // The inputs and the output of the graph, to fill and to read.
+    struct Tensors {
         ggml_tensor* patches = nullptr;
         ggml_tensor* positions = nullptr;
         ggml_tensor* key_bias = nullptr;
@@ -187,8 +184,6 @@ struct AudioEventModel::Impl {
 
     std::string id;
     CedConfig config;
-    AudioModelDevice device;
-    int threads = 1;
     std::optional<LogMelFrontend> frontend;
     // Input BatchNorm folded to one multiply and one add per mel band.
     std::vector<float> band_scale;
@@ -200,18 +195,8 @@ struct AudioEventModel::Impl {
     // Tokens of a full window, and of every graph.
     size_t max_tokens = 0;
     size_t patch_elements = 0;
-    size_t max_nodes = 0;
 
-    // The backend the model's weights and nodes live on (the device's, or
-    // the CPU backend under the cpu backend) and the CPU backend ggml's
-    // scheduler requires as its last entry (the same object on CPU).
-    ggml_backend_t main_backend = nullptr;
-    ggml_backend_t cpu_backend = nullptr;
-    ggml_backend_dev_t required_device = nullptr;
-    ggml_context* weights_ctx = nullptr;
-    ggml_backend_buffer_t weights_buffer = nullptr;
-    ggml_backend_sched_t sched = nullptr;
-    std::vector<uint8_t> graph_meta;
+    std::optional<AudioGraphRuntime> runtime;
 
     ggml_tensor* patch_w = nullptr;
     ggml_tensor* patch_b = nullptr;
@@ -231,72 +216,7 @@ struct AudioEventModel::Impl {
 
     std::mutex mutex;
     StagePlacement warmup;
-    bool armed = false;
-    uint64_t off_device = 0;
-    std::set<std::string> reported;
-    uint64_t weights_bytes = 0;
-    uint64_t compute_bytes = 0;
     uint64_t warmup_ms = 0;
-
-    ~Impl() {
-        if (sched != nullptr) {
-            ggml_backend_sched_free(sched);
-        }
-        if (weights_buffer != nullptr) {
-            ggml_backend_buffer_free(weights_buffer);
-        }
-        if (weights_ctx != nullptr) {
-            ggml_free(weights_ctx);
-        }
-        if (main_backend != nullptr && main_backend != cpu_backend) {
-            ggml_backend_free(main_backend);
-        }
-        if (cpu_backend != nullptr) {
-            ggml_backend_free(cpu_backend);
-        }
-    }
-
-    ggml_tensor* weight_1d(const std::string& name, size_t n) {
-        ggml_tensor* tensor = ggml_new_tensor_1d(weights_ctx, GGML_TYPE_F32, static_cast<int64_t>(n));
-        ggml_set_name(tensor, name.c_str());
-        return tensor;
-    }
-
-    // A PyTorch [rows, cols] matrix: ggml counts the fastest dimension first.
-    ggml_tensor* weight_2d(const std::string& name, size_t rows, size_t cols) {
-        ggml_tensor* tensor = ggml_new_tensor_2d(weights_ctx, GGML_TYPE_F32,
-                                                 static_cast<int64_t>(cols),
-                                                 static_cast<int64_t>(rows));
-        ggml_set_name(tensor, name.c_str());
-        return tensor;
-    }
-
-    static void upload(ggml_tensor* tensor, std::span<const float> values) {
-        if (values.size_bytes() != ggml_nbytes(tensor)) {
-            throw std::logic_error("audio event model: weight size mismatch for " +
-                                   std::string(tensor->name));
-        }
-        ggml_backend_tensor_set(tensor, values.data(), 0, values.size_bytes());
-    }
-
-    void open_backends() {
-        cpu_backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-        if (cpu_backend == nullptr) {
-            throw std::runtime_error("audio event model '" + id +
-                                     "': ggml's CPU backend did not start");
-        }
-        if (device.device == nullptr) {
-            main_backend = cpu_backend;
-        } else {
-            main_backend = ggml_backend_dev_init(device.device, nullptr);
-            if (main_backend == nullptr) {
-                throw std::runtime_error(device.requirement + ": audio event model '" + id +
-                                         "' could not open " + device.label +
-                                         "; nothing runs on the CPU instead");
-            }
-        }
-        required_device = ggml_backend_get_device(main_backend);
-    }
 
     void load_weights(const SafetensorsFile& file) {
         const size_t dim = config.embed_dim;
@@ -305,23 +225,17 @@ struct AudioEventModel::Impl {
 
         // Tensors of the weights context: 8 outside the blocks, 16 a block.
         const size_t tensor_count = 8 + 16 * config.depth;
-        ggml_init_params params{};
-        params.mem_size = ggml_tensor_overhead() * tensor_count;
-        params.mem_buffer = nullptr;
-        params.no_alloc = true;
-        weights_ctx = ggml_init(params);
-        if (weights_ctx == nullptr) {
-            throw std::runtime_error("audio event model '" + id + "': ggml context failed");
-        }
+        AudioGraphRuntime& rt = *runtime;
+        rt.begin_weights(tensor_count);
 
-        patch_w = weight_2d("patch_w", dim, patch_elements);
-        patch_b = weight_1d("patch_b", dim);
-        norm_w = weight_1d("norm_w", dim);
-        norm_b = weight_1d("norm_b", dim);
-        head_ln_w = weight_1d("head_ln_w", dim);
-        head_ln_b = weight_1d("head_ln_b", dim);
-        head_w = weight_2d("head_w", classes, dim);
-        head_b = weight_1d("head_b", classes);
+        patch_w = rt.weight_2d("patch_w", dim, patch_elements);
+        patch_b = rt.weight_1d("patch_b", dim);
+        norm_w = rt.weight_1d("norm_w", dim);
+        norm_b = rt.weight_1d("norm_b", dim);
+        head_ln_w = rt.weight_1d("head_ln_w", dim);
+        head_ln_b = rt.weight_1d("head_ln_b", dim);
+        head_w = rt.weight_2d("head_w", classes, dim);
+        head_b = rt.weight_1d("head_b", classes);
         blocks.resize(config.depth);
         // Every weight has a name of its own: ggml's OpenVINO backend keys the
         // constants of a graph by tensor name, and blocks that all called a
@@ -329,31 +243,25 @@ struct AudioEventModel::Impl {
         for (size_t i = 0; i < blocks.size(); i++) {
             Block& block = blocks[i];
             const std::string prefix = "blk." + std::to_string(i) + ".";
-            block.ln1_w = weight_1d(prefix + "ln1_w", dim);
-            block.ln1_b = weight_1d(prefix + "ln1_b", dim);
-            block.q_w = weight_2d(prefix + "q_w", dim, dim);
-            block.q_b = weight_1d(prefix + "q_b", dim);
-            block.k_w = weight_2d(prefix + "k_w", dim, dim);
-            block.k_b = weight_1d(prefix + "k_b", dim);
-            block.v_w = weight_2d(prefix + "v_w", dim, dim);
-            block.v_b = weight_1d(prefix + "v_b", dim);
-            block.proj_w = weight_2d(prefix + "proj_w", dim, dim);
-            block.proj_b = weight_1d(prefix + "proj_b", dim);
-            block.ln2_w = weight_1d(prefix + "ln2_w", dim);
-            block.ln2_b = weight_1d(prefix + "ln2_b", dim);
-            block.fc1_w = weight_2d(prefix + "fc1_w", config.mlp_hidden, dim);
-            block.fc1_b = weight_1d(prefix + "fc1_b", config.mlp_hidden);
-            block.fc2_w = weight_2d(prefix + "fc2_w", dim, config.mlp_hidden);
-            block.fc2_b = weight_1d(prefix + "fc2_b", dim);
+            block.ln1_w = rt.weight_1d(prefix + "ln1_w", dim);
+            block.ln1_b = rt.weight_1d(prefix + "ln1_b", dim);
+            block.q_w = rt.weight_2d(prefix + "q_w", dim, dim);
+            block.q_b = rt.weight_1d(prefix + "q_b", dim);
+            block.k_w = rt.weight_2d(prefix + "k_w", dim, dim);
+            block.k_b = rt.weight_1d(prefix + "k_b", dim);
+            block.v_w = rt.weight_2d(prefix + "v_w", dim, dim);
+            block.v_b = rt.weight_1d(prefix + "v_b", dim);
+            block.proj_w = rt.weight_2d(prefix + "proj_w", dim, dim);
+            block.proj_b = rt.weight_1d(prefix + "proj_b", dim);
+            block.ln2_w = rt.weight_1d(prefix + "ln2_w", dim);
+            block.ln2_b = rt.weight_1d(prefix + "ln2_b", dim);
+            block.fc1_w = rt.weight_2d(prefix + "fc1_w", config.mlp_hidden, dim);
+            block.fc1_b = rt.weight_1d(prefix + "fc1_b", config.mlp_hidden);
+            block.fc2_w = rt.weight_2d(prefix + "fc2_w", dim, config.mlp_hidden);
+            block.fc2_b = rt.weight_1d(prefix + "fc2_b", dim);
         }
 
-        weights_buffer = ggml_backend_alloc_ctx_tensors(weights_ctx, main_backend);
-        if (weights_buffer == nullptr) {
-            throw std::runtime_error(device.requirement + ": audio event model '" + id +
-                                     "' could not allocate its weights on " + device.label);
-        }
-        ggml_backend_buffer_set_usage(weights_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        weights_bytes = ggml_backend_buffer_get_size(weights_buffer);
+        rt.allocate_weights();
 
         const auto shape = [](std::initializer_list<size_t> dims) {
             return std::vector<size_t>(dims);
@@ -365,8 +273,8 @@ struct AudioEventModel::Impl {
         // The patch embedding is a convolution whose stride equals its
         // kernel, so it is a matrix over flattened patches; the weight's
         // [dim, 1, patch, patch] bytes are that matrix as they stand.
-        upload(patch_w, read("encoder.patch_embed.proj.weight", shape({dim, 1, patch, patch})));
-        upload(patch_b, read("encoder.patch_embed.proj.bias", shape({dim})));
+        rt.upload(patch_w, read("encoder.patch_embed.proj.weight", shape({dim, 1, patch, patch})));
+        rt.upload(patch_b, read("encoder.patch_embed.proj.bias", shape({dim})));
 
         // time_pos_embed [1, dim, 1, T] and freq_pos_embed [1, dim, F, 1]
         // are added to the patch grid; one vector per token here, tokens
@@ -385,37 +293,37 @@ struct AudioEventModel::Impl {
             }
         }
 
-        upload(norm_w, read("encoder.norm.weight", shape({dim})));
-        upload(norm_b, read("encoder.norm.bias", shape({dim})));
-        upload(head_ln_w, read("outputlayer.0.weight", shape({dim})));
-        upload(head_ln_b, read("outputlayer.0.bias", shape({dim})));
-        upload(head_w, read("outputlayer.1.weight", shape({classes, dim})));
-        upload(head_b, read("outputlayer.1.bias", shape({classes})));
+        rt.upload(norm_w, read("encoder.norm.weight", shape({dim})));
+        rt.upload(norm_b, read("encoder.norm.bias", shape({dim})));
+        rt.upload(head_ln_w, read("outputlayer.0.weight", shape({dim})));
+        rt.upload(head_ln_b, read("outputlayer.0.bias", shape({dim})));
+        rt.upload(head_w, read("outputlayer.1.weight", shape({classes, dim})));
+        rt.upload(head_b, read("outputlayer.1.bias", shape({classes})));
 
         for (size_t i = 0; i < config.depth; i++) {
             const std::string prefix = "encoder.blocks." + std::to_string(i) + ".";
             Block& block = blocks[i];
-            upload(block.ln1_w, read(prefix + "norm1.weight", shape({dim})));
-            upload(block.ln1_b, read(prefix + "norm1.bias", shape({dim})));
+            rt.upload(block.ln1_w, read(prefix + "norm1.weight", shape({dim})));
+            rt.upload(block.ln1_b, read(prefix + "norm1.bias", shape({dim})));
             // One Linear(dim, 3 * dim) holds query, key and value in that
             // order; three matrices here, so each projection is its own node.
             const std::span<const float> qkv_w =
                 read(prefix + "attn.qkv.weight", shape({3 * dim, dim}));
             const std::span<const float> qkv_b = read(prefix + "attn.qkv.bias", shape({3 * dim}));
-            upload(block.q_w, qkv_w.subspan(0, dim * dim));
-            upload(block.k_w, qkv_w.subspan(dim * dim, dim * dim));
-            upload(block.v_w, qkv_w.subspan(2 * dim * dim, dim * dim));
-            upload(block.q_b, qkv_b.subspan(0, dim));
-            upload(block.k_b, qkv_b.subspan(dim, dim));
-            upload(block.v_b, qkv_b.subspan(2 * dim, dim));
-            upload(block.proj_w, read(prefix + "attn.proj.weight", shape({dim, dim})));
-            upload(block.proj_b, read(prefix + "attn.proj.bias", shape({dim})));
-            upload(block.ln2_w, read(prefix + "norm2.weight", shape({dim})));
-            upload(block.ln2_b, read(prefix + "norm2.bias", shape({dim})));
-            upload(block.fc1_w, read(prefix + "mlp.fc1.weight", shape({config.mlp_hidden, dim})));
-            upload(block.fc1_b, read(prefix + "mlp.fc1.bias", shape({config.mlp_hidden})));
-            upload(block.fc2_w, read(prefix + "mlp.fc2.weight", shape({dim, config.mlp_hidden})));
-            upload(block.fc2_b, read(prefix + "mlp.fc2.bias", shape({dim})));
+            rt.upload(block.q_w, qkv_w.subspan(0, dim * dim));
+            rt.upload(block.k_w, qkv_w.subspan(dim * dim, dim * dim));
+            rt.upload(block.v_w, qkv_w.subspan(2 * dim * dim, dim * dim));
+            rt.upload(block.q_b, qkv_b.subspan(0, dim));
+            rt.upload(block.k_b, qkv_b.subspan(dim, dim));
+            rt.upload(block.v_b, qkv_b.subspan(2 * dim, dim));
+            rt.upload(block.proj_w, read(prefix + "attn.proj.weight", shape({dim, dim})));
+            rt.upload(block.proj_b, read(prefix + "attn.proj.bias", shape({dim})));
+            rt.upload(block.ln2_w, read(prefix + "norm2.weight", shape({dim})));
+            rt.upload(block.ln2_b, read(prefix + "norm2.bias", shape({dim})));
+            rt.upload(block.fc1_w, read(prefix + "mlp.fc1.weight", shape({config.mlp_hidden, dim})));
+            rt.upload(block.fc1_b, read(prefix + "mlp.fc1.bias", shape({config.mlp_hidden})));
+            rt.upload(block.fc2_w, read(prefix + "mlp.fc2.weight", shape({dim, config.mlp_hidden})));
+            rt.upload(block.fc2_b, read(prefix + "mlp.fc2.bias", shape({dim})));
         }
 
         // BatchNorm2d over the mel bands in inference mode: one scale and
@@ -459,18 +367,9 @@ struct AudioEventModel::Impl {
     // graph instead of one per length. Tensors are [embedding, tokens]:
     // ggml's first dimension is the one a matrix product and a
     // normalization run along.
-    Graph build_graph() {
-        ggml_init_params params{};
-        params.mem_size = graph_meta.size();
-        params.mem_buffer = graph_meta.data();
-        params.no_alloc = true;
-        Graph g;
-        g.ctx = ggml_init(params);
-        if (g.ctx == nullptr) {
-            throw std::runtime_error("audio event model '" + id + "': graph context failed");
-        }
-        ggml_context* ctx = g.ctx;
-        g.graph = ggml_new_graph_custom(ctx, max_nodes, false);
+    Tensors build_graph(AudioGraphRuntime::Graph& graph) {
+        ggml_context* ctx = graph.ctx;
+        Tensors g;
 
         const int64_t dim = static_cast<int64_t>(config.embed_dim);
         const int64_t heads = static_cast<int64_t>(config.num_heads);
@@ -534,48 +433,8 @@ struct AudioEventModel::Impl {
         g.logits = linear(ctx, head_w, head_b, pooled);
         ggml_set_name(g.logits, "logits");
         ggml_set_output(g.logits);
-        ggml_build_forward_expand(g.graph, g.logits);
+        ggml_build_forward_expand(graph.graph, g.logits);
         return g;
-    }
-
-    void create_scheduler() {
-        max_nodes = 256 + 64 * config.depth;
-        graph_meta.resize(ggml_tensor_overhead() * max_nodes +
-                          ggml_graph_overhead_custom(max_nodes, false));
-        std::vector<ggml_backend_t> backends{main_backend};
-        if (cpu_backend != main_backend) {
-            backends.push_back(cpu_backend);
-        }
-        sched = ggml_backend_sched_new(backends.data(), nullptr, static_cast<int>(backends.size()),
-                                       max_nodes, false, true);
-        if (sched == nullptr) {
-            throw std::runtime_error("audio event model '" + id + "': ggml scheduler failed");
-        }
-        Graph full = build_graph();
-        const bool reserved = ggml_backend_sched_reserve(sched, full.graph);
-        ggml_free(full.ctx);
-        if (!reserved) {
-            throw std::runtime_error(device.requirement + ": audio event model '" + id +
-                                     "' could not reserve its working memory on " + device.label);
-        }
-        compute_bytes = ggml_backend_sched_get_buffer_size(sched, main_backend);
-        ggml_backend_sched_reset(sched);
-    }
-
-    void set_threads() {
-        for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); i++) {
-            ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
-            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-            ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
-            if (reg == nullptr) {
-                continue;
-            }
-            auto* set_n_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
-                ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads"));
-            if (set_n_threads != nullptr) {
-                set_n_threads(backend, threads);
-            }
-        }
     }
 
     // Log-mel of the window, normalized per band, cut into patches: one row
@@ -630,34 +489,32 @@ struct AudioEventModel::Impl {
         }
         std::vector<float> pooling(max_tokens, 0.0f);
         std::fill_n(pooling.begin(), tokens, 1.0f / static_cast<float>(tokens));
-        Graph g = build_graph();
         std::vector<float> scores(config.labels.size());
+        AudioGraphRuntime::Graph graph = runtime->begin_graph();
         try {
-            if (!ggml_backend_sched_alloc_graph(sched, g.graph)) {
-                throw std::runtime_error("audio event model '" + id +
-                                         "': could not allocate the graph on " + device.label);
-            }
-            ggml_backend_tensor_set(g.patches, patches.data(), 0, patches.size() * sizeof(float));
-            ggml_backend_tensor_set(g.positions, positions.data(), 0,
-                                    positions.size() * sizeof(float));
-            ggml_backend_tensor_set(g.key_bias, key_bias.data(), 0,
-                                    key_bias.size() * sizeof(ggml_fp16_t));
-            ggml_backend_tensor_set(g.pooling, pooling.data(), 0, pooling.size() * sizeof(float));
-            set_threads();
-            if (ggml_backend_sched_graph_compute(sched, g.graph) != GGML_STATUS_SUCCESS) {
-                throw std::runtime_error("audio event model '" + id + "': inference failed on " +
-                                         device.label);
-            }
-            // The scheduler's node placement is gone after the reset below.
-            record_graph_placement(*seen, required_device, sched, g.graph);
-            ggml_backend_tensor_get(g.logits, scores.data(), 0, scores.size() * sizeof(float));
+            const Tensors g = build_graph(graph);
+            runtime->compute(
+                graph,
+                [&] {
+                    ggml_backend_tensor_set(g.patches, patches.data(), 0,
+                                            patches.size() * sizeof(float));
+                    ggml_backend_tensor_set(g.positions, positions.data(), 0,
+                                            positions.size() * sizeof(float));
+                    ggml_backend_tensor_set(g.key_bias, key_bias.data(), 0,
+                                            key_bias.size() * sizeof(ggml_fp16_t));
+                    ggml_backend_tensor_set(g.pooling, pooling.data(), 0,
+                                            pooling.size() * sizeof(float));
+                },
+                [&] {
+                    ggml_backend_tensor_get(g.logits, scores.data(), 0,
+                                            scores.size() * sizeof(float));
+                },
+                seen);
         } catch (...) {
-            ggml_backend_sched_reset(sched);
-            ggml_free(g.ctx);
+            runtime->end_graph(graph);
             throw;
         }
-        ggml_backend_sched_reset(sched);
-        ggml_free(g.ctx);
+        runtime->end_graph(graph);
         // Classes are scored independently: a sigmoid each, no softmax.
         for (float& score : scores) {
             if (!std::isfinite(score)) {
@@ -676,8 +533,6 @@ AudioEventModel::AudioEventModel(std::string id, const std::string& weights_path
     : impl_(std::make_unique<Impl>()) {
     Impl& m = *impl_;
     m.id = std::move(id);
-    m.device = device;
-    m.threads = std::max(1, threads);
     m.config = parse_ced_config(read_text_file(config_path), config_path);
     m.frontend.emplace(LogMelConfig{
         .sample_rate = media::kModelSampleRate,
@@ -694,9 +549,10 @@ AudioEventModel::AudioEventModel(std::string id, const std::string& weights_path
     m.patch_elements = m.config.patch_size * m.config.patch_size;
 
     const SafetensorsFile file(weights_path);
-    m.open_backends();
+    m.runtime.emplace("audio event model '" + m.id + "'", device, threads);
     m.load_weights(file);
-    m.create_scheduler();
+    m.runtime->create_scheduler(256 + 64 * m.config.depth,
+                                [&](AudioGraphRuntime::Graph& graph) { m.build_graph(graph); });
 
     // One full window of silence: every node of the graph runs once, on the
     // device or not at all.
@@ -707,20 +563,7 @@ AudioEventModel::AudioEventModel(std::string id, const std::string& weights_path
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
                                                               start)
             .count());
-    if (m.warmup.compute_nodes == 0 || m.warmup.on_device != m.warmup.compute_nodes) {
-        std::string strays;
-        for (const auto& [op_on_backend, count] : m.warmup.elsewhere) {
-            strays += (strays.empty() ? "" : "; ") + std::to_string(count) + " x " + op_on_backend;
-        }
-        throw std::runtime_error(m.device.requirement + ": audio event model '" + m.id +
-                                 "' does not run completely on " + m.device.label + ": " +
-                                 (strays.empty() ? std::string("the graph has no compute nodes")
-                                                 : strays) +
-                                 " (compute nodes on the device: " +
-                                 std::to_string(m.warmup.on_device) + "/" +
-                                 std::to_string(m.warmup.compute_nodes) + ")");
-    }
-    m.armed = true;
+    m.runtime->require_whole_placement(m.warmup);
 }
 
 AudioEventModel::~AudioEventModel() = default;
@@ -752,16 +595,7 @@ std::vector<float> AudioEventModel::score(std::span<const float> pcm) {
     std::lock_guard<std::mutex> lock(m.mutex);
     StagePlacement seen;
     std::vector<float> scores = m.infer(pcm, &seen);
-    for (const auto& [op_on_backend, count] : seen.elsewhere) {
-        m.off_device += count;
-        metrics_add_audio_model_off_device_nodes(count);
-        if (m.reported.insert(op_on_backend).second) {
-            std::println(stderr,
-                         "grpc-asr placement: audio event model {} ran {} outside {}; "
-                         "grpc_asr_audio_model_off_device_nodes_total counts every such node",
-                         m.id, op_on_backend, m.device.label);
-        }
-    }
+    m.runtime->account(seen);
     metrics_record_audio_event_window(static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
                                                              start)
@@ -770,15 +604,15 @@ std::vector<float> AudioEventModel::score(std::span<const float> pcm) {
 }
 
 const std::string& AudioEventModel::device_label() const {
-    return impl_->device.label;
+    return impl_->runtime->device().label;
 }
 
 uint64_t AudioEventModel::weights_bytes() const {
-    return impl_->weights_bytes;
+    return impl_->runtime->weights_bytes();
 }
 
 uint64_t AudioEventModel::compute_bytes() const {
-    return impl_->compute_bytes;
+    return impl_->runtime->compute_bytes();
 }
 
 const StagePlacement& AudioEventModel::warmup_placement() const {
@@ -787,7 +621,7 @@ const StagePlacement& AudioEventModel::warmup_placement() const {
 
 uint64_t AudioEventModel::off_device_nodes() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->off_device;
+    return impl_->runtime->off_device_nodes();
 }
 
 uint64_t AudioEventModel::warmup_ms() const {

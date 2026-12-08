@@ -28,11 +28,13 @@
 #   5. with GRPC_ASR_PARAKEET_MODEL set (#35): the same with Parakeet as the
 #      streaming model, with the compute nodes of its encoder, predictor and
 #      joint graphs on the device, and more GPU memory in use than in step 4;
-#   6. with GRPC_ASR_AUDIO_EVENT_MODELS set (e.g. "ced-base", downloaded into
-#      <models-dir>/audio/ with scripts/fetch-audio-models.sh): each audio
-#      model must log that it loaded on CUDA<n> with every compute node on
-#      the device, its off-device counter must read 0, and more GPU memory
-#      must be in use than in step 4.
+#   6. with GRPC_ASR_AUDIO_EVENT_MODELS (e.g. "ced-base") or
+#      GRPC_ASR_SPEAKER_EMBEDDING_MODELS (e.g. "ecapa-voxceleb") set, the
+#      models downloaded into <models-dir>/audio/ with
+#      scripts/fetch-audio-models.sh: each audio model must log that it
+#      loaded on CUDA<n> with every compute node on the device, its
+#      off-device counter must read 0, and more GPU memory must be in use
+#      than in step 4.
 set -euo pipefail
 image=${1:?cuda image}
 models=${2:?models dir}
@@ -183,12 +185,17 @@ if [ -n "${GRPC_ASR_PARAKEET_MODEL:-}" ]; then
   echo "GPU memory with Parakeet: $with_parakeet MiB"
   docker rm -f "$server" >/dev/null
 fi
-# Step 6: audio models beside Whisper, when GRPC_ASR_AUDIO_EVENT_MODELS names
-# them. Same rule as Whisper: on the card, whole, or no startup.
-if [ -n "${GRPC_ASR_AUDIO_EVENT_MODELS:-}" ]; then
-  echo "== boot with the GPU and audio models: $GRPC_ASR_AUDIO_EVENT_MODELS"
+# Step 6: audio models beside Whisper, when GRPC_ASR_AUDIO_EVENT_MODELS or
+# GRPC_ASR_SPEAKER_EMBEDDING_MODELS names them. Same rule as Whisper: on the
+# card, whole, or no startup.
+audio_models="${GRPC_ASR_AUDIO_EVENT_MODELS:-},${GRPC_ASR_SPEAKER_EMBEDDING_MODELS:-}"
+audio_models=${audio_models//,/ }
+if [ -n "${audio_models// /}" ]; then
+  echo "== boot with the GPU and audio models: $audio_models"
   docker run -d --name "$server" -p 127.0.0.1::9464 "${run_args[@]}" "${base_env[@]}" \
-    -e "GRPC_ASR_AUDIO_EVENT_MODELS=$GRPC_ASR_AUDIO_EVENT_MODELS" --gpus all "$image" >/dev/null
+    -e "GRPC_ASR_AUDIO_EVENT_MODELS=${GRPC_ASR_AUDIO_EVENT_MODELS:-}" \
+    -e "GRPC_ASR_SPEAKER_EMBEDDING_MODELS=${GRPC_ASR_SPEAKER_EMBEDDING_MODELS:-}" \
+    --gpus all "$image" >/dev/null
   listening=false
   for _ in $(seq 1 600); do
     if docker logs "$server" 2>&1 | grep -q "grpc-asr listening on"; then listening=true; break; fi
@@ -198,7 +205,7 @@ if [ -n "${GRPC_ASR_AUDIO_EVENT_MODELS:-}" ]; then
   [ "$listening" = true ] || fail "server with audio models did not come up"
   docker logs "$server" > "$work/audio.log" 2>&1
   grep "^grpc-asr audio model " "$work/audio.log" || true
-  for model in ${GRPC_ASR_AUDIO_EVENT_MODELS//,/ }; do
+  for model in $audio_models; do
     line=$(grep "^grpc-asr audio model loaded: $model (.*) on CUDA[0-9]* (" "$work/audio.log" || true)
     [ -n "$line" ] || fail "audio model $model did not load on CUDA"
     echo "$line" | awk '

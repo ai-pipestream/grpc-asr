@@ -84,6 +84,7 @@ struct StreamResult {
     size_t documents = 0;
     ai::pipestream::document::v1::Document document;
     std::vector<asrv1::AudioEventWindow> audio_events;
+    std::vector<asrv1::SpeakerEmbeddingWindow> speaker_embeddings;
     // Set when a final segment was received before the upload finished —
     // the wire-level proof the server is not batching.
     bool final_before_upload_done = false;
@@ -126,6 +127,9 @@ void consume_event(StreamResult& result, const asrv1::TranscribeResponse& respon
             break;
         case asrv1::TranscribeResponse::kAudioEvents:
             result.audio_events.push_back(response.audio_events());
+            break;
+        case asrv1::TranscribeResponse::kSpeakerEmbedding:
+            result.speaker_embeddings.push_back(response.speaker_embedding());
             break;
         default:
             break;
@@ -2095,8 +2099,9 @@ bool verify_audio_events(const std::shared_ptr<grpc::Channel>& channel, asr::Con
                 "GetServiceInfo lists the audio model");
         const asrv1::AudioModelInfo& model = info.audio_models(0);
         require(model.id() == "ced-tiny" && model.task() == asrv1::AUDIO_MODEL_TASK_EVENT_TAGS &&
-                    model.class_count() == 527,
-                "id, task and class count");
+                    model.class_count() == 527 && model.window_ms() == 10120 &&
+                    model.embedding_dimensions() == 0,
+                "id, task, class count and window");
         require(model.device() == "CPU", "the cpu backend's audio model is on the CPU: " +
                                              model.device());
         require(model.compute_nodes() > 0 &&
@@ -2122,6 +2127,378 @@ bool verify_audio_events(const std::shared_ptr<grpc::Channel>& channel, asr::Con
             "grpc_asr_audio_model_off_device_nodes_total stays 0");
     require(seconds.has_value() && *seconds > 0.0,
             "grpc_asr_audio_event_inference_seconds_total moves");
+    server->Shutdown();
+    return true;
+}
+
+double cosine_of(const asrv1::SpeakerEmbeddingWindow& a, const asrv1::SpeakerEmbeddingWindow& b) {
+    double dot = 0.0;
+    double aa = 0.0;
+    double bb = 0.0;
+    for (int i = 0; i < a.values_size() && i < b.values_size(); i++) {
+        dot += static_cast<double>(a.values(i)) * b.values(i);
+        aa += static_cast<double>(a.values(i)) * a.values(i);
+        bb += static_cast<double>(b.values(i)) * b.values(i);
+    }
+    return dot / std::sqrt(aa * bb);
+}
+
+// Speaker embeddings on the Transcribe stream
+// (TranscribeOptions.speaker_embeddings), under the same rules as the sound
+// event tags above: the refusals need no model, and the embedding cases run
+// the published ecapa-voxceleb from <models_dir>/audio/ecapa-voxceleb.
+// Returns false when they did not run.
+bool verify_speaker_embeddings(const std::shared_ptr<grpc::Channel>& channel, asr::Config config,
+                               asr::engine::ModelPool& pool, const std::string& jfk,
+                               uint16_t metrics_port) {
+    // The suite's main server loaded no audio model.
+    asrv1::TranscribeOptions embedded = options_for("tiny.en");
+    embedded.mutable_speaker_embeddings();
+    StreamResult result = transcribe(channel, embedded, jfk);
+    require(result.status.error_code() == grpc::StatusCode::FAILED_PRECONDITION &&
+                result.status.error_message().find("GRPC_ASR_SPEAKER_EMBEDDING_MODELS") !=
+                    std::string::npos,
+            "speaker_embeddings on a server without a model is FAILED_PRECONDITION, got " +
+                result.status.error_message());
+    require(result.finals.empty() && result.speaker_embeddings.empty() && !result.got_complete,
+            "a refused request for embeddings is not answered with a transcript");
+    {
+        asrv1::TranscribeOptions remote = embedded;
+        remote.mutable_remote()->set_url("http://localhost:8000/v1/audio/transcriptions");
+        result = transcribe(channel, remote, jfk);
+        require(result.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+                    result.status.error_message().find("speaker_embeddings cannot be combined "
+                                                       "with remote") != std::string::npos,
+                "speaker_embeddings with remote is INVALID_ARGUMENT, got " +
+                    result.status.error_message());
+    }
+
+    // Startup refusals. Each is a server that does not start.
+    const auto startup_error = [&](const asr::Config& bad) {
+        try {
+            asr::engine::AudioModels models(bad, pool);
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+        return std::string();
+    };
+    const std::string id = "ecapa-voxceleb";
+    const std::filesystem::path work = std::filesystem::temp_directory_path() /
+                                       ("grpc-asr-speaker-embeddings-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(work / "audio" / id);
+    asr::Config bad = config;
+    bad.models_dir = work.string();
+    bad.speaker_embedding_models = {"ecapa-huge"};
+    std::string message = startup_error(bad);
+    require(message.starts_with("GRPC_ASR_SPEAKER_EMBEDDING_MODELS") &&
+                message.find("'ecapa-huge' is not a speaker embedding model") !=
+                    std::string::npos &&
+                message.find("(known: ecapa-voxceleb)") != std::string::npos,
+            "an unknown speaker model id stops startup and lists the known ids: " + message);
+    // A model of another task is not a speaker embedding model.
+    bad.speaker_embedding_models = {"ced-tiny"};
+    message = startup_error(bad);
+    require(message.find("'ced-tiny' is not a speaker embedding model") != std::string::npos,
+            "an audio event model named as a speaker model stops startup: " + message);
+    bad.speaker_embedding_models = {id};
+    message = startup_error(bad);
+    require(message.find("has no file at") != std::string::npos &&
+                message.find("scripts/fetch-audio-models.sh ecapa-voxceleb") !=
+                    std::string::npos &&
+                message.find("Apache-2.0") != std::string::npos,
+            "missing weights stop startup and name the download script and licence: " + message);
+    {
+        // A file by the right name that is not the pinned one.
+        std::ofstream(work / "audio" / id / "embedding_model.ckpt") << "not the weights";
+    }
+    message = startup_error(bad);
+    std::filesystem::remove_all(work);
+    require(message.find("is not the file this build pins") != std::string::npos,
+            "weights that are not the pinned bytes stop startup: " + message);
+
+    const asr::engine::AudioModelCatalogEntry* pin = asr::engine::find_audio_model(id);
+    require(pin != nullptr, "ecapa-voxceleb is in the catalogue");
+    if (!std::filesystem::exists(asr::engine::audio_model_dir(config.models_dir, id) +
+                                 "/embedding_model.ckpt")) {
+        return false;
+    }
+    // The tagger rides along when its model is provisioned too, to show the
+    // two models hear the same stream.
+    const bool with_tags = std::filesystem::exists(
+        asr::engine::audio_model_dir(config.models_dir, "ced-tiny") + "/model.safetensors");
+
+    config.speaker_embedding_models = {id};
+    if (with_tags) {
+        config.audio_event_models = {"ced-tiny"};
+    }
+    asr::engine::AudioModels audio_models(config, pool);
+    asr::AsrServiceImpl service(config, pool, audio_models);
+    int port = 0;
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&service);
+    auto server = builder.BuildAndStart();
+    require(server != nullptr, "speaker embedding server started");
+    auto embedding = grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
+                                         grpc::InsecureChannelCredentials());
+
+    const auto windows_before = scrape_metric_value(http_get_metrics(metrics_port),
+                                                    "grpc_asr_speaker_embedding_windows_total");
+    require(windows_before.has_value(), "grpc_asr_speaker_embedding_windows_total is exported");
+
+    // The transcript is what it is without embeddings, and they ride along.
+    const StreamResult plain = transcribe(embedding, options_for("tiny.en"), jfk);
+    require(plain.status.ok() && plain.speaker_embeddings.empty() &&
+                !plain.complete.has_speaker_embedding_summary(),
+            "no embeddings and no summary unless speaker_embeddings was set");
+    result = transcribe(embedding, embedded, jfk);
+    require(result.status.ok(), "embedded wav transcribes OK: " + result.status.error_message());
+    require(final_text(result) == final_text(plain), "embedding does not change the transcript");
+    require(result.got_complete && result.complete_last,
+            "every embedding arrives before the trailer");
+    require(result.audio_events.empty() && !result.complete.has_audio_event_summary(),
+            "a loaded tagger stays silent unless audio_events was set");
+
+    // jfk.wav is 11 s: three full 3 s windows, and a fourth that ends with
+    // the audio and starts 3 s before.
+    require(result.speaker_embeddings.size() == 4,
+            "11 s are four windows, got " + std::to_string(result.speaker_embeddings.size()));
+    const uint64_t starts[] = {0, 3000, 6000, 8000};
+    for (size_t i = 0; i < 4; i++) {
+        const asrv1::SpeakerEmbeddingWindow& window = result.speaker_embeddings[i];
+        require(window.index() == i && window.start_ms() == starts[i] &&
+                    window.end_ms() == starts[i] + 3000,
+                "window " + std::to_string(i) + " covers " + std::to_string(window.start_ms()) +
+                    " to " + std::to_string(window.end_ms()) + " ms");
+        require(window.model() == id && !window.has_channel() && window.values_size() == 192,
+                "a mixdown window of 192 values names its model");
+        for (const float value : window.values()) {
+            require(std::isfinite(value), "an embedding holds finite values");
+        }
+    }
+    // The first window is the reference's embedding of the first 3 s
+    // (SpeechBrain's EncoderClassifier.encode_batch on the same samples).
+    // A copy: `result` is reused by the cases below.
+    const asrv1::SpeakerEmbeddingWindow first = result.speaker_embeddings[0];
+    const float reference[] = {32.532372f, -33.735706f, 0.132940f, 18.453442f,
+                               6.463708f,  4.697979f,   21.551483f, -22.148268f};
+    for (int i = 0; i < 8; i++) {
+        require(std::abs(first.values(i) - reference[i]) < 0.05f,
+                "value " + std::to_string(i) + " of the first window is " +
+                    std::to_string(first.values(i)) + ", reference " +
+                    std::to_string(reference[i]));
+    }
+    // One speaker throughout: every window is well above 0.25, the cosine
+    // SpeechBrain's verification takes as "same speaker".
+    for (size_t i = 1; i < 4; i++) {
+        const double similarity = cosine_of(first, result.speaker_embeddings[i]);
+        require(similarity > 0.4 && similarity < 0.9999,
+                "window " + std::to_string(i) + " is the same speaker as window 0 and not the "
+                "same audio: cosine " + std::to_string(similarity));
+    }
+    const asrv1::SpeakerEmbeddingSummary summary = result.complete.speaker_embedding_summary();
+    require(result.complete.has_speaker_embedding_summary() && summary.model() == id &&
+                summary.window_count() == 4 && summary.dimensions() == 192 &&
+                summary.embedded_duration_ms() == 11000 && summary.hop_ms() == 3000,
+            "the trailer's summary states the windows, the size, the audio and the hop");
+
+    // Options: a named model and a hop. A window starts every second while
+    // a full one fits; the ninth ends with the audio, so there is no tenth.
+    asrv1::TranscribeOptions options = embedded;
+    options.mutable_speaker_embeddings()->set_model(id);
+    options.mutable_speaker_embeddings()->set_hop_ms(1000);
+    result = transcribe(embedding, options, jfk);
+    require(result.status.ok() && result.speaker_embeddings.size() == 9,
+            "a 1 s hop over 11 s is nine windows, got " +
+                std::to_string(result.speaker_embeddings.size()));
+    for (size_t i = 0; i < result.speaker_embeddings.size(); i++) {
+        require(result.speaker_embeddings[i].start_ms() == i * 1000 &&
+                    result.speaker_embeddings[i].end_ms() == i * 1000 + 3000,
+                "hop 1000: window " + std::to_string(i) + " starts at its hop");
+    }
+    require(result.speaker_embeddings[0].SerializeAsString() == first.SerializeAsString() &&
+                cosine_of(result.speaker_embeddings[3], first) < 0.9999,
+            "the hop moves the windows, not what a window holds");
+    require(result.complete.speaker_embedding_summary().window_count() == 9 &&
+                result.complete.speaker_embedding_summary().hop_ms() == 1000 &&
+                result.complete.speaker_embedding_summary().embedded_duration_ms() == 11000,
+            "the summary states the hop and counts the audio once");
+
+    // Bad options are refused before any media is read.
+    const auto refused = [&](asrv1::TranscribeOptions bad_options, const std::string& word) {
+        const StreamResult rejected = transcribe(embedding, bad_options, jfk);
+        require(rejected.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+                    rejected.status.error_message().find(word) != std::string::npos,
+                word + " is INVALID_ARGUMENT, got " + rejected.status.error_message());
+        require(!rejected.got_media_info, "refused before the media is read");
+    };
+    options = embedded;
+    options.mutable_speaker_embeddings()->set_model("ecapa-other");
+    refused(options, "'ecapa-other' is not loaded (loaded: ecapa-voxceleb)");
+    options = embedded;
+    options.mutable_speaker_embeddings()->set_hop_ms(100);
+    refused(options, "hop_ms 100 is not from 250 to 3000");
+    options = embedded;
+    options.mutable_speaker_embeddings()->set_hop_ms(3001);
+    refused(options, "hop_ms 3001");
+
+    // Per channel: each channel is embedded on its own, and says which it
+    // is. Channel 0 is the speech; its windows are the mixdown's windows.
+    options = embedded;
+    options.set_channel_mode(asrv1::CHANNEL_MODE_PER_CHANNEL);
+    result = transcribe(embedding, options, make_stereo_jfk_ch0_wav(jfk));
+    require(result.status.ok(),
+            "stereo per channel with embeddings: " + result.status.error_message());
+    require(result.speaker_embeddings.size() == 8,
+            "four windows for each of two channels, got " +
+                std::to_string(result.speaker_embeddings.size()));
+    int per_channel[2] = {0, 0};
+    for (const asrv1::SpeakerEmbeddingWindow& window : result.speaker_embeddings) {
+        require(window.has_channel() && window.channel() < 2, "a per-channel window names it");
+        require(window.index() == static_cast<uint32_t>(per_channel[window.channel()]++),
+                "window indexes count per channel");
+        if (window.index() == 0) {
+            const double similarity = cosine_of(window, first);
+            require((similarity > 0.999) == (window.channel() == 0),
+                    "the spoken channel's first window is the speech and the silent channel's "
+                    "is not: channel " + std::to_string(window.channel()) + " has cosine " +
+                        std::to_string(similarity));
+        }
+    }
+    require(result.complete.speaker_embedding_summary().window_count() == 8 &&
+                result.complete.speaker_embedding_summary().embedded_duration_ms() == 22000,
+            "the summary adds the channels up");
+
+    // Media shorter than a window: one window as long as the media.
+    result = transcribe(embedding, embedded, make_wav(1.25, 440.0));
+    require(result.status.ok() && result.speaker_embeddings.size() == 1 &&
+                result.speaker_embeddings[0].start_ms() == 0 &&
+                result.speaker_embeddings[0].end_ms() == 1250 &&
+                result.speaker_embeddings[0].values_size() == 192,
+            "1.25 s of audio is one window of 1.25 s: " + result.status.error_message());
+
+    // Embeddings are live: the first window leaves while the client still
+    // holds the end of the media, not after the whole upload was read.
+    {
+        const std::string tone = make_wav(30.0, 440.0);
+        auto stub = asrv1::AsrService::NewStub(embedding);
+        grpc::ClientContext context;
+        auto stream = stub->Transcribe(&context);
+        asrv1::TranscribeRequest request;
+        *request.mutable_options() = embedded;
+        stream->Write(request);
+        const size_t send_now = tone.size() - kChunk;
+        for (size_t offset = 0; offset < send_now; offset += kChunk) {
+            request.Clear();
+            request.mutable_chunk()->set_data(
+                tone.substr(offset, std::min(kChunk, send_now - offset)));
+            require(stream->Write(request), "the upload is accepted");
+        }
+        asrv1::TranscribeResponse response;
+        bool window_during_upload = false;
+        size_t windows = 0;
+        while (!window_during_upload && stream->Read(&response)) {
+            if (response.event_case() == asrv1::TranscribeResponse::kSpeakerEmbedding) {
+                window_during_upload = true;
+                windows++;
+                require(response.speaker_embedding().index() == 0 &&
+                            response.speaker_embedding().end_ms() == 3000,
+                        "the first window covers the first 3 s");
+            }
+        }
+        require(window_during_upload,
+                "an embedding arrives while the client still holds the last media chunk");
+        request.Clear();
+        request.mutable_chunk()->set_data(tone.substr(send_now));
+        stream->Write(request);
+        stream->WritesDone();
+        bool complete = false;
+        while (stream->Read(&response)) {
+            if (response.event_case() == asrv1::TranscribeResponse::kSpeakerEmbedding) {
+                require(!complete, "no embedding after the trailer");
+                windows++;
+            } else if (response.event_case() == asrv1::TranscribeResponse::kComplete) {
+                complete = true;
+                require(response.complete().speaker_embedding_summary().window_count() == 10 &&
+                            response.complete().speaker_embedding_summary().embedded_duration_ms() ==
+                                30000,
+                        "30 s are ten windows");
+            }
+        }
+        const grpc::Status status = stream->Finish();
+        require(status.ok() && complete && windows == 10,
+                "the live-embedded stream completes: " + status.error_message());
+    }
+
+    // A folded document still comes with the typed embeddings beside it.
+    options = embedded;
+    options.set_emit_document(true);
+    result = transcribe(embedding, options, jfk);
+    require(result.status.ok() && result.documents == 1 && result.speaker_embeddings.size() == 4,
+            "emit_document and speaker_embeddings together: " + result.status.error_message());
+
+    // Tags and embeddings on one stream: each model hears the whole audio.
+    size_t tag_windows = 0;
+    if (with_tags) {
+        options = embedded;
+        options.mutable_audio_events();
+        result = transcribe(embedding, options, jfk);
+        require(result.status.ok() && result.audio_events.size() == 2 &&
+                    result.speaker_embeddings.size() == 4 && result.complete_last,
+                "audio_events and speaker_embeddings together: " +
+                    result.status.error_message());
+        require(result.speaker_embeddings[0].SerializeAsString() == first.SerializeAsString() &&
+                    result.audio_events[0].tags(0).label() == "Speech" &&
+                    final_text(result) == final_text(plain),
+                "the tagger and the embedder do not disturb each other or the transcript");
+        require(result.complete.audio_event_summary().window_count() == 2 &&
+                    result.complete.speaker_embedding_summary().window_count() == 4,
+                "the trailer carries both summaries");
+        tag_windows = 2;
+    }
+
+    // GetServiceInfo: the model, where it runs, and what it is licensed as.
+    {
+        auto stub = asrv1::AsrService::NewStub(embedding);
+        grpc::ClientContext context;
+        asrv1::GetServiceInfoResponse info;
+        require(stub->GetServiceInfo(&context, {}, &info).ok() &&
+                    info.audio_models_size() == (with_tags ? 2 : 1),
+                "GetServiceInfo lists the audio models");
+        const asrv1::AudioModelInfo& model = info.audio_models(info.audio_models_size() - 1);
+        require(model.id() == id && model.task() == asrv1::AUDIO_MODEL_TASK_SPEAKER_EMBEDDING &&
+                    model.embedding_dimensions() == 192 && model.window_ms() == 3000 &&
+                    model.class_count() == 0,
+                "id, task, dimensions and window");
+        require(model.device() == "CPU",
+                "the cpu backend's speaker model is on the CPU: " + model.device());
+        require(model.compute_nodes() > 0 &&
+                    model.compute_nodes_on_device() == model.compute_nodes(),
+                "every compute node is on the device");
+        require(model.weights_bytes() > 80'000'000 && model.compute_bytes() > 0,
+                "memory is reported");
+        require(model.license() == "Apache-2.0" && !model.non_commercial() &&
+                    model.source_url() == pin->source_url() &&
+                    model.weights_sha256() == pin->weights_sha256,
+                "licence, origin and hash are the pinned ones");
+    }
+
+    const std::string metrics = http_get_metrics(metrics_port);
+    const auto windows_after =
+        scrape_metric_value(metrics, "grpc_asr_speaker_embedding_windows_total");
+    const auto off_device =
+        scrape_metric_value(metrics, "grpc_asr_audio_model_off_device_nodes_total");
+    const auto seconds =
+        scrape_metric_value(metrics, "grpc_asr_speaker_embedding_inference_seconds_total");
+    const double expected_windows = 4 + 9 + 8 + 1 + 10 + 4 + (tag_windows > 0 ? 4 : 0);
+    require(windows_after.has_value() && *windows_after == *windows_before + expected_windows,
+            "grpc_asr_speaker_embedding_windows_total counts every window: " +
+                std::to_string(*windows_after - *windows_before) + " of " +
+                std::to_string(expected_windows));
+    require(off_device.has_value() && *off_device == 0.0,
+            "grpc_asr_audio_model_off_device_nodes_total stays 0");
+    require(seconds.has_value() && *seconds > 0.0,
+            "grpc_asr_speaker_embedding_inference_seconds_total moves");
     server->Shutdown();
     return true;
 }
@@ -2382,6 +2759,15 @@ int main() {
                 return missing;
             }
             std::println("note: ced-tiny not provisioned; the tagging cases were not run");
+        }
+        if (!verify_speaker_embeddings(channel, config, pool, jfk, metrics.port())) {
+            const int missing = missing_model_input("no ecapa-voxceleb weights under " +
+                                                    config.models_dir + "/audio");
+            if (missing != 77) {
+                return missing;
+            }
+            std::println(
+                "note: ecapa-voxceleb not provisioned; the speaker embedding cases were not run");
         }
         if (have_ffmpeg()) {
             verify_video(channel, sample);

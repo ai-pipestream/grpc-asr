@@ -166,6 +166,19 @@ message TranscribeOptions {
   // available with `remote`, which decodes no audio here
   // (INVALID_ARGUMENT).
   AudioEventOptions audio_events = 23;
+
+  // Emit a speaker embedding (a voice print: a vector that is close for
+  // two stretches of one voice and far for two voices) for every stretch
+  // of the audio, beside the transcript. Setting this message turns it on:
+  // the server runs a speaker embedding model over the same decoded audio
+  // the transcript is made from and emits one SpeakerEmbeddingWindow per
+  // stretch as it is decoded, then a SpeakerEmbeddingSummary on the
+  // trailer. Requires a speaker embedding model on the server
+  // (GetServiceInfoResponse.audio_models); FAILED_PRECONDITION when none
+  // is loaded, INVALID_ARGUMENT when the named model is not loaded or the
+  // options are out of range. Not available with `remote`, which decodes
+  // no audio here (INVALID_ARGUMENT).
+  SpeakerEmbeddingOptions speaker_embeddings = 24;
 }
 
 // What to tag and how much of it to report. Every field has a server
@@ -184,6 +197,23 @@ message AudioEventOptions {
   // its own probability), so several can pass at once and a quiet window
   // can pass none.
   optional float min_score = 3;
+}
+
+// Which model embeds the audio and how closely its windows are spaced.
+// Every field has a server default, so an empty message is a complete
+// request.
+message SpeakerEmbeddingOptions {
+  // Speaker embedding model id, e.g. "ecapa-voxceleb". Empty means the
+  // first model in the server's GRPC_ASR_SPEAKER_EMBEDDING_MODELS list. An
+  // id the server did not load fails with INVALID_ARGUMENT, never a
+  // download.
+  string model = 1;
+  // Distance between the starts of two consecutive windows, in
+  // milliseconds. Zero means the model's window length (3000 ms for
+  // ECAPA), so the windows tile the audio; less makes them overlap, for a
+  // finer time resolution at the cost of one inference per hop. From 250
+  // to the window length; anything else fails with INVALID_ARGUMENT.
+  uint32 hop_ms = 2;
 }
 
 // Decoder settings for the local whisper.cpp engine.
@@ -536,7 +566,43 @@ message TranscribeResponse {
     // is decoded, in time order per channel, and tile the decoded audio
     // with no gap and no overlap.
     AudioEventWindow audio_events = 7;
+    // The speaker embedding of one stretch of the audio, only when
+    // TranscribeOptions.speaker_embeddings was set. Windows arrive as the
+    // audio is decoded, in time order per channel.
+    SpeakerEmbeddingWindow speaker_embedding = 8;
   }
+}
+
+// The speaker embedding of one stretch of audio.
+//
+// The model embeds whatever the stretch holds: the server does not look
+// for speech first, so a stretch of music or silence gets a vector too.
+// Use the segments' times or the audio event tags to pick the stretches
+// that hold speech.
+message SpeakerEmbeddingWindow {
+  // Zero-based window index, counted per channel.
+  uint32 index = 1;
+  // Window start in milliseconds from the beginning of the media.
+  uint64 start_ms = 2;
+  // Window end in milliseconds from the beginning of the media. A window
+  // is as long as the model's input (3000 ms for ECAPA). Two exceptions,
+  // both at the end of the audio: the last window ends where the audio
+  // does and starts one window length before that, so it overlaps the one
+  // before it when the audio is not a whole number of hops long; and audio
+  // shorter than one window gives a single window as long as the audio,
+  // embedded with the audio repeated to fill the model's input.
+  uint64 end_ms = 3;
+  // The embedding, as many values as the model has dimensions (192 for
+  // ECAPA; AudioModelInfo.embedding_dimensions). The values are the
+  // model's own output, not scaled to unit length: compare two embeddings
+  // of one model by cosine similarity. Embeddings of different models are
+  // not comparable.
+  repeated float values = 4;
+  // Zero-based source channel the window was decoded from; only set under
+  // CHANNEL_MODE_PER_CHANNEL.
+  optional uint32 channel = 5;
+  // Id of the model that produced the embedding, e.g. "ecapa-voxceleb".
+  string model = 6;
 }
 
 // The sound events an audio event model heard in one stretch of audio.
@@ -747,6 +813,27 @@ message TranscriptComplete {
   // The sound events over the whole media, only when
   // TranscribeOptions.audio_events was set.
   AudioEventSummary audio_event_summary = 10;
+  // What the stream's SpeakerEmbeddingWindow events add up to, only when
+  // TranscribeOptions.speaker_embeddings was set.
+  SpeakerEmbeddingSummary speaker_embedding_summary = 11;
+}
+
+// The speaker embeddings of a whole media: how many SpeakerEmbeddingWindow
+// events the stream carried (every channel under CHANNEL_MODE_PER_CHANNEL)
+// and what they are. A reader that counted fewer lost events.
+message SpeakerEmbeddingSummary {
+  // Id of the model that produced the embeddings, e.g. "ecapa-voxceleb".
+  string model = 1;
+  // Number of SpeakerEmbeddingWindow events the stream carried.
+  uint32 window_count = 2;
+  // Number of values in each embedding.
+  uint32 dimensions = 3;
+  // Audio the windows were cut from, in milliseconds, summed over
+  // channels. Overlapping windows do not count their overlap twice.
+  uint64 embedded_duration_ms = 4;
+  // Distance between the starts of two consecutive windows, in
+  // milliseconds: SpeakerEmbeddingOptions.hop_ms after the default.
+  uint32 hop_ms = 5;
 }
 
 // The sound events of a whole media, summed over its AudioEventWindow
@@ -877,6 +964,8 @@ enum AudioModelTask {
   AUDIO_MODEL_TASK_UNSPECIFIED = 0;
   // Sound event tags per window (AudioEventWindow).
   AUDIO_MODEL_TASK_EVENT_TAGS = 1;
+  // A speaker embedding per window (SpeakerEmbeddingWindow).
+  AUDIO_MODEL_TASK_SPEAKER_EMBEDDING = 2;
 }
 
 // One audio model the server loaded: what it is, where it runs, what it
@@ -915,6 +1004,12 @@ message AudioModelInfo {
   string weights_sha256 = 11;
   // Number of classes the model scores; zero for models without classes.
   uint32 class_count = 12;
+  // Number of values in each embedding the model produces; zero for models
+  // that produce no embedding.
+  uint32 embedding_dimensions = 13;
+  // Length of the model's input window in milliseconds (10120 for CED,
+  // 3000 for ECAPA).
+  uint32 window_ms = 14;
 }
 
 // Frontend advertisement. Same shape in every ai-pipestream grpc service:

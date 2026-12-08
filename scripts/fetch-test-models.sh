@@ -20,3 +20,6 @@ fetch ggml-parakeet-tdt-0.6b-v3-q8_0.bin https://huggingface.co/ggml-org/parakee
 # publisher and never shipped: --accept-license is this test setup accepting
 # that licence, and the image build's runtime stage copies nothing from here.
 "$(dirname "$0")/fetch-audio-models.sh" --accept-license ced-tiny "$destination"
+# The speaker embedding tests run SpeechBrain's ECAPA-TDNN (Apache-2.0),
+# under the same terms.
+"$(dirname "$0")/fetch-audio-models.sh" --accept-license ecapa-voxceleb "$destination"

@@ -21,6 +21,7 @@ void clear_env() {
          {"GRPC_ASR_LISTEN_ADDRESS", "GRPC_ASR_BACKEND", "GRPC_ASR_CUDA_DEVICE",
           "GRPC_ASR_OPENVINO_MODE", "GRPC_ASR_OPENVINO_DEVICE", "GRPC_ASR_OPENVINO_CACHE_DIR",
           "GRPC_ASR_MODELS_DIR", "GRPC_ASR_MODELS", "GRPC_ASR_AUDIO_EVENT_MODELS",
+          "GRPC_ASR_SPEAKER_EMBEDDING_MODELS",
           "GRPC_ASR_CONCURRENCY",
           "GRPC_ASR_WARMUP", "GRPC_ASR_QUEUE_TIMEOUT_SECONDS",
           "GRPC_ASR_MAX_MEDIA_BYTES", "GRPC_ASR_MAX_DURATION_SECONDS",
@@ -279,11 +280,36 @@ void verify_audio_event_models() {
             "an audio event model named twice fails loud");
 }
 
+// GRPC_ASR_SPEAKER_EMBEDDING_MODELS follows the same rules and is its own
+// list: naming a model in one does not load it for the other.
+void verify_speaker_embedding_models() {
+    clear_env();
+    require(load_config_from_env().speaker_embedding_models.empty(),
+            "no speaker embedding model is loaded unless one is named");
+    ::setenv("GRPC_ASR_SPEAKER_EMBEDDING_MODELS", "", 1);
+    require(load_config_from_env().speaker_embedding_models.empty(),
+            "an empty GRPC_ASR_SPEAKER_EMBEDDING_MODELS turns embeddings off cleanly");
+    ::setenv("GRPC_ASR_SPEAKER_EMBEDDING_MODELS", " ecapa-voxceleb ,", 1);
+    ::setenv("GRPC_ASR_AUDIO_EVENT_MODELS", "ced-tiny", 1);
+    const Config config = load_config_from_env();
+    require(config.speaker_embedding_models.size() == 1 &&
+                config.speaker_embedding_models[0] == "ecapa-voxceleb",
+            "speaker embedding models trimmed and split");
+    require(config.audio_event_models.size() == 1 && config.audio_event_models[0] == "ced-tiny",
+            "the two lists are separate");
+    ::unsetenv("GRPC_ASR_AUDIO_EVENT_MODELS");
+    require(rejects("GRPC_ASR_SPEAKER_EMBEDDING_MODELS", " , "),
+            "a list naming no speaker embedding model fails loud");
+    require(rejects("GRPC_ASR_SPEAKER_EMBEDDING_MODELS", "ecapa-voxceleb,ecapa-voxceleb"),
+            "a speaker embedding model named twice fails loud");
+}
+
 }  // namespace
 
 int main() {
     try {
         verify_audio_event_models();
+        verify_speaker_embedding_models();
         verify_defaults();
         verify_overrides();
         verify_models_list();

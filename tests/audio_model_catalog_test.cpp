@@ -47,8 +47,11 @@ void verify_catalogue() {
         // Pinned to a commit, never a branch: "main" would let the bytes
         // behind a licence statement change.
         require(is_lower_hex(entry.revision, 40), id + " is pinned to a full commit id");
-        require(is_lower_hex(entry.weights_sha256, 64) && is_lower_hex(entry.config_sha256, 64),
-                id + " pins SHA-256 digests");
+        require(is_lower_hex(entry.weights_sha256, 64), id + " pins its weights' SHA-256");
+        // A model has a config file with a pinned digest, or neither.
+        require(entry.config_file.empty() ? entry.config_sha256.empty()
+                                          : is_lower_hex(entry.config_sha256, 64),
+                id + " pins its config's SHA-256 when it has a config");
         require(!entry.license.empty() && !entry.training_data.empty(),
                 id + " states its licence and training data");
         require(!entry.weights_file.contains('/') && !entry.config_file.contains('/') &&
@@ -72,7 +75,10 @@ void verify_catalogue() {
                 asr::engine::find_audio_model("ced-base ") == nullptr,
             "ids match exactly");
     const std::string ids = asr::engine::audio_model_ids(AudioModelTask::kEventTags);
-    require(ids.contains("ced-tiny") && ids.contains("ced-base"), "ids are listed: " + ids);
+    require(ids.contains("ced-tiny") && ids.contains("ced-base") && !ids.contains("ecapa"),
+            "ids are listed by task: " + ids);
+    require(asr::engine::audio_model_ids(AudioModelTask::kSpeakerEmbedding) == "ecapa-voxceleb",
+            "the speaker embedding models are listed");
 }
 
 // The "pin a|b|c..." lines of the script, split on '|'.

@@ -46,6 +46,10 @@ struct Config {
     // one this build knows and its files must be the pinned ones, or
     // startup fails. The first id is the default model of a request.
     std::vector<std::string> audio_event_models;
+    // Speaker embedding models to load beside Whisper ("ecapa-voxceleb"),
+    // under the same rules as audio_event_models. Empty means none:
+    // a request for speaker embeddings fails FAILED_PRECONDITION.
+    std::vector<std::string> speaker_embedding_models;
     // Concurrent transcriptions per model: whisper states created at
     // startup per loaded context.
     size_t concurrency = 2;

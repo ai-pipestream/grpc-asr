@@ -8,8 +8,8 @@
 #include <string_view>
 #include <vector>
 
+#include "engine/audio_graph_runtime.h"
 #include "engine/placement.h"
-#include "ggml-backend.h"
 
 namespace asr::engine {
 
@@ -38,20 +38,6 @@ struct CedConfig {
 // overlap, a centered STFT), not every model the reference code can
 // describe.
 CedConfig parse_ced_config(std::string_view json, const std::string& origin);
-
-// The device an audio model must run on, and the words for it.
-struct AudioModelDevice {
-    // The ggml device every compute node of the model must run on. nullptr
-    // means the ggml CPU backend, which is the cpu backend's explicit
-    // choice and never a stand-in for another device.
-    ggml_backend_dev_t device = nullptr;
-    // For GetServiceInfo and logs: "CUDA0 (NVIDIA GeForce RTX 4080 SUPER)",
-    // "OpenVINO GPU (Intel(R) Arc(TM) ...)", "CPU".
-    std::string label;
-    // The setting that asked for it, for error messages:
-    // "GRPC_ASR_BACKEND=cuda".
-    std::string requirement;
-};
 
 // A CED audio event tagger (ViT over log-mel patches) on ggml: the published
 // safetensors weights are read as they are and uploaded to the device, and
