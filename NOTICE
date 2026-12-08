@@ -60,6 +60,20 @@ and third-party notices from that archive are at
 runtime through whisper.cpp's OpenVINO encoder and ggml's OpenVINO backend
 (both part of whisper.cpp, MIT License).
 
+Model weights
+-------------
+
+No image and no release of grpc-asr contains model weights. The audio
+models the server can run beside Whisper (the CED sound event taggers,
+https://huggingface.co/mispeech, Apache License 2.0) are downloaded by the
+operator from their publisher with scripts/fetch-audio-models.sh, which
+shows each model's licence and asks for an OK first, and are used under the
+publisher's licence. A model whose licence forbids commercial use is marked
+as non-commercial there, in the server's log and in GetServiceInfo. The CED
+implementation in src/engine/audio_event_model.cpp is this project's own,
+written from the published architecture (Dinkel et al., "CED: Consistent
+ensemble distillation for audio tagging", arXiv 2308.11957).
+
 Every image states the license in its ai.pipestream.ffmpeg.license label
 and carries this file at /usr/share/doc/grpc-asr/NOTICE. Like any
 Ubuntu-based image, the images also contain the base system's own packages

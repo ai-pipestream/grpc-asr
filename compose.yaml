@@ -20,6 +20,9 @@ services:
       GRPC_ASR_LISTEN_ADDRESS: 0.0.0.0:50055
       GRPC_ASR_MODELS_DIR: /models
       GRPC_ASR_MODELS: ${GRPC_ASR_MODELS:-tiny.en}
+      # Sound event tagging is off unless a model is named here and its
+      # weights were downloaded with scripts/fetch-audio-models.sh.
+      GRPC_ASR_AUDIO_EVENT_MODELS: ${GRPC_ASR_AUDIO_EVENT_MODELS:-}
       GRPC_ASR_WORKER_TARGET: ${GRPC_ASR_WORKER_TARGET:-}
       GRPC_ASR_STREAM_BACKEND: ${GRPC_ASR_STREAM_BACKEND:-whisper}
       GRPC_ASR_STREAM_MODEL: ${GRPC_ASR_STREAM_MODEL:-tiny.en}

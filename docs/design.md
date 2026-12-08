@@ -39,7 +39,9 @@ Document and provides extension fallback when magic sniffing is inconclusive),
 `window_seconds` (clamped into `[min_window_seconds, window_seconds]`),
 `decoding` (initial prompt, greedy/beam sampling, hallucination thresholds,
 non-speech token suppression), `channel_mode` (`MIXDOWN` or `PER_CHANNEL`),
-and `remote` (allowlisted outbound OpenAI-compatible transcription).
+`remote` (allowlisted outbound OpenAI-compatible transcription), and
+`audio_events` (sound event tags from an audio model the server loaded; see
+3c).
 
 Events, in order:
 
@@ -176,6 +178,57 @@ Validation and endpoint authorization run before any media byte is decoded:
   absent. Text with no segment to carry it (`response_format=json`, or an
   empty `segments` beside it) becomes one segment spanning the media.
 
+### 3c. Audio models beside the transcript (`TranscribeOptions.audio_events`)
+
+Small audio models run over the PCM the transcription already decodes. The
+service taps the reader each transcription pulls its samples through, so the
+audio is decoded once, nothing is buffered beyond one model window (10.12 s
+for CED), and the results leave on the same stream as the segments:
+
+- `AudioEventWindow` (response event 7): one per window, as soon as its
+  audio is decoded. Windows tile the audio without gap or overlap; the last
+  one ends where the audio does. Tags are the classes at or above
+  `min_score`, at most `top_k`, highest first.
+- `TranscriptComplete.audio_event_summary`: per class reported at least
+  once, its highest score, its mean over all scored audio weighted by
+  window length, and how long and in how many windows it was reported.
+- `GetServiceInfoResponse.audio_models`: each loaded model with its device,
+  memory, node placement, licence, origin and weights hash.
+
+Models are named in `GRPC_ASR_AUDIO_EVENT_MODELS` and loaded at startup on
+the backend's device. The catalogue (`src/engine/audio_model_catalog.cpp`)
+pins each model's publisher repository, revision, file hashes and licence;
+the server loads only files with the pinned SHA-256 from
+`<GRPC_ASR_MODELS_DIR>/audio/<id>/`. Weights are never shipped: the operator
+downloads them with `scripts/fetch-audio-models.sh`, which shows the licence
+and asks for an OK. A non-commercial licence is marked in the catalogue, the
+script, the log and `AudioModelInfo.non_commercial`.
+
+CED (`src/engine/audio_event_model.cpp`) is a ViT over 16 by 16 log-mel
+patches. It runs as a ggml graph on the scheduler, the way Whisper does: the
+published safetensors file is mapped and its tensors uploaded to the device
+(`src/engine/safetensors.cpp`), the log-mel front end
+(`src/engine/audio_features.cpp`, matching torchaudio) and the input
+BatchNorm run on the CPU, and the patch projection, the twelve transformer
+blocks, the pooling and the classifier run on the device. A warmup inference
+must place every compute node there or startup fails;
+`grpc_asr_audio_model_off_device_nodes_total` counts any that move later.
+Every window runs the same graph, sized for a full window. A shorter tail
+window fills the first tokens; the rest are padding that an attention bias
+keeps every token from attending to and that the pooling leaves out, so the
+scores are the reference's at the tail's own length (which the model's
+separable time and frequency position embeddings allow) while the device
+compiles and holds one graph. A graph per length cost the Arc B70 about
+180 MiB of card memory for each new tail length of ced-base, never
+returned. Keys and values enter the attention node as half floats, the form
+ggml's CUDA and OpenVINO attention both take, and every weight tensor has a
+name of its own, which the OpenVINO backend keys its constants by.
+
+The folded Document does not carry the tags: the vendored Document schema
+has no typed slot for sound events, and nothing is written to a custom
+field in its place. They stay on the typed stream until the schema gains
+one.
+
 ## 4. Mapping to Document (implemented in-repo)
 
 The fold lives here (`src/document/document_fold.{h,cpp}`), following the
@@ -271,3 +324,16 @@ matching `decode_warnings`; the clean fixtures carry none. The video fixture ass
 segments are present and the keyframe count matches the interval when
 enabled, zero when not. A missing backend makes the process exit at
 startup, not on the first RPC.
+
+Audio models: the log-mel front end is checked against torchaudio's values
+(`audio-features-test`), the CED graph against an independent PyTorch
+forward pass over the published weights (`audio-event-model-test` on ggml's
+CPU backend, `audio-event-model-cuda-test` and
+`audio-event-model-openvino-test` on the device of a build with that
+backend), the
+safetensors reader against malformed files (`safetensors-test`), the
+windowing and the summary on a model authored by the test
+(`audio-event-tagger-test`), and the catalogue against the download
+script's pins (`audio-model-catalog-test`). `asr-service-test` asserts a tag
+window arrives while the client still holds the last media chunk, that every
+window precedes the trailer, and the refusals.

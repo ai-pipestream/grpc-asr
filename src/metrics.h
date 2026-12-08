@@ -133,6 +133,12 @@ void metrics_record_warmup_ms(uint64_t warmup_ms);
 // device after startup (full mode). Anything above 0 is CPU work nobody
 // asked for.
 void metrics_add_off_device_nodes(uint64_t count);
+// Compute nodes of an audio model (sound event tagger, ...) the scheduler
+// ran outside the device the server's backend selects, after startup.
+// Anything above 0 is work on a device nobody asked for.
+void metrics_add_audio_model_off_device_nodes(uint64_t count);
+// One window scored by an audio event model, with its wall time.
+void metrics_record_audio_event_window(uint64_t duration_ns);
 
 // Stream, resident-memory, latency, RTF, and child-process hooks.
 void metrics_inc_streams_active();

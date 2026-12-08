@@ -6,6 +6,7 @@
 
 #include "ai/pipestream/asr/v1/asr_service.grpc.pb.h"
 #include "config.h"
+#include "engine/audio_models.h"
 #include "engine/model_pool.h"
 #include "service/service_info_backend.h"
 
@@ -16,7 +17,10 @@ namespace asr {
 // free-list, acquired only after the request has fully validated.
 class AsrServiceImpl final : public ai::pipestream::asr::v1::AsrService::Service {
   public:
-    AsrServiceImpl(const Config& config, engine::ModelPool& pool);
+    // `audio_models` holds the models that run beside the transcript; an
+    // empty one turns those request options into FAILED_PRECONDITION.
+    AsrServiceImpl(const Config& config, engine::ModelPool& pool,
+                   const engine::AudioModels& audio_models);
 
     grpc::Status Transcribe(
         grpc::ServerContext* context,
@@ -40,6 +44,7 @@ class AsrServiceImpl final : public ai::pipestream::asr::v1::AsrService::Service
   private:
     const Config& config_;
     engine::ModelPool& pool_;
+    const engine::AudioModels& audio_models_;
 };
 
 }  // namespace asr

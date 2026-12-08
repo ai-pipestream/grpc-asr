@@ -1,0 +1,153 @@
+#include "engine/audio_model_catalog.h"
+
+#include <openssl/evp.h>
+
+#include <array>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+namespace asr::engine {
+
+namespace {
+
+// Licences and hashes were read from each model's Hugging Face page and
+// files on 2026-12-08. scripts/fetch-audio-models.sh carries the same pins;
+// tests/audio_model_catalog_test.cpp fails when the two disagree.
+//
+// CED (Dinkel et al., "CED: Consistent ensemble distillation for audio
+// tagging", arXiv 2308.11957): ViT audio taggers over 64-bin log-mel
+// patches, 527 AudioSet classes. Weights Apache-2.0 (model cards of
+// mispeech/ced-*), trained on AudioSet.
+constexpr std::array<AudioModelCatalogEntry, 4> kCatalog{{
+    {
+        .id = "ced-tiny",
+        .task = AudioModelTask::kEventTags,
+        .repository = "mispeech/ced-tiny",
+        .revision = "ace276d29dd0bb3f3517b0fa8cf300738c409019",
+        .weights_file = "model.safetensors",
+        .weights_sha256 = "0e086f0cd62814c6def89001f3f25193f75955696f6975ef6800af31d00d6dd7",
+        .config_file = "config.json",
+        .config_sha256 = "3a060c57c28b8138cf66bbab2c0dcab79f07c871b600f52a06f2652bf3cad2bd",
+        .license = "Apache-2.0",
+        .non_commercial = false,
+        .training_data = "AudioSet",
+    },
+    {
+        .id = "ced-mini",
+        .task = AudioModelTask::kEventTags,
+        .repository = "mispeech/ced-mini",
+        .revision = "26c3ebcae85d4330f4fc26763f029539a3afcda0",
+        .weights_file = "model.safetensors",
+        .weights_sha256 = "e4070d02ca53ec7a1df83bbf779a0e70bc2bbc0a9bacde6330e1dc37c990b215",
+        .config_file = "config.json",
+        .config_sha256 = "4036cba16f3759f5588e731029327969ff30a475fe23268fa698530cd7fd10ea",
+        .license = "Apache-2.0",
+        .non_commercial = false,
+        .training_data = "AudioSet",
+    },
+    {
+        .id = "ced-small",
+        .task = AudioModelTask::kEventTags,
+        .repository = "mispeech/ced-small",
+        .revision = "06bb40c5ec089e96867ebc5246be02441f4a71e4",
+        .weights_file = "model.safetensors",
+        .weights_sha256 = "a495e319a620dec4c8b7ca7bb927667ed68169a9efc1a943ccbf5d5c6f9c0c71",
+        .config_file = "config.json",
+        .config_sha256 = "8b76f3ed8b7a443cbcc7d124d23c7faf222e690f338e4753920697282978cac9",
+        .license = "Apache-2.0",
+        .non_commercial = false,
+        .training_data = "AudioSet",
+    },
+    {
+        .id = "ced-base",
+        .task = AudioModelTask::kEventTags,
+        .repository = "mispeech/ced-base",
+        .revision = "db3e14a8db4c21b56b165261c39649741a900e7f",
+        .weights_file = "model.safetensors",
+        .weights_sha256 = "314935693ed1dcef07576ca0c41277c51c642f3847bc5eb03918c5277eb79af9",
+        .config_file = "config.json",
+        .config_sha256 = "ac55e3cecfd75f3cd2e1b1a22ad3f74b4b197655efd7e3a14dd5228293b32dfb",
+        .license = "Apache-2.0",
+        .non_commercial = false,
+        .training_data = "AudioSet",
+    },
+}};
+
+}  // namespace
+
+std::string AudioModelCatalogEntry::source_url() const {
+    return "https://huggingface.co/" + std::string(repository) + "/tree/" + std::string(revision);
+}
+
+std::string AudioModelCatalogEntry::download_url(std::string_view file) const {
+    return "https://huggingface.co/" + std::string(repository) + "/resolve/" +
+           std::string(revision) + "/" + std::string(file);
+}
+
+std::span<const AudioModelCatalogEntry> audio_model_catalog() {
+    return kCatalog;
+}
+
+const AudioModelCatalogEntry* find_audio_model(std::string_view id) {
+    for (const AudioModelCatalogEntry& entry : kCatalog) {
+        if (entry.id == id) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+std::string audio_model_ids(AudioModelTask task) {
+    std::string ids;
+    for (const AudioModelCatalogEntry& entry : kCatalog) {
+        if (entry.task == task) {
+            ids += (ids.empty() ? "" : ", ") + std::string(entry.id);
+        }
+    }
+    return ids;
+}
+
+std::string sha256_file_hex(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        throw std::invalid_argument("cannot open " + path);
+    }
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(),
+                                                                 &EVP_MD_CTX_free);
+    if (ctx == nullptr || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1) {
+        throw std::runtime_error("SHA-256 is not available");
+    }
+    std::vector<char> buffer(1 << 20);
+    while (file) {
+        file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        const std::streamsize got = file.gcount();
+        if (got > 0 && EVP_DigestUpdate(ctx.get(), buffer.data(), static_cast<size_t>(got)) != 1) {
+            throw std::runtime_error("SHA-256 failed over " + path);
+        }
+    }
+    if (file.bad()) {
+        throw std::invalid_argument("cannot read " + path);
+    }
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned int length = 0;
+    if (EVP_DigestFinal_ex(ctx.get(), digest.data(), &length) != 1) {
+        throw std::runtime_error("SHA-256 failed over " + path);
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(length * 2);
+    for (unsigned int i = 0; i < length; i++) {
+        hex.push_back(kHex[digest[i] >> 4]);
+        hex.push_back(kHex[digest[i] & 0x0F]);
+    }
+    return hex;
+}
+
+std::string audio_model_dir(const std::string& models_dir, std::string_view id) {
+    return (std::filesystem::path(models_dir) / "audio" / id).string();
+}
+
+}  // namespace asr::engine

@@ -69,7 +69,10 @@ int main() {
         // backend or weight file stops the process here, not on the first
         // RPC.
         asr::engine::ModelPool pool(config);
-        asr::AsrServiceImpl service(config, pool);
+        // The audio models beside Whisper load on the same device, under the
+        // same rule: as configured, or the process stops here.
+        asr::engine::AudioModels audio_models(config, pool);
+        asr::AsrServiceImpl service(config, pool, audio_models);
         asr::StreamingRuntime streaming(pool, config);
 
         grpc::EnableDefaultHealthCheckService(true);
