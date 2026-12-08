@@ -441,7 +441,7 @@ uint32_t read_be32(const uint8_t* p) {
 }
 
 std::vector<std::string> build_audio_argv(const std::string& ffmpeg, const char* input_spec,
-                                          std::optional<uint32_t> channel) {
+                                          std::optional<uint32_t> channel, uint32_t sample_rate) {
     std::vector<std::string> argv = {ffmpeg, "-v", "error", "-i", input_spec, "-map", "a:0"};
     if (channel.has_value()) {
         argv.push_back("-af");
@@ -453,7 +453,7 @@ std::vector<std::string> build_audio_argv(const std::string& ffmpeg, const char*
     argv.push_back("-f");
     argv.push_back("f32le");
     argv.push_back("-ar");
-    argv.push_back(std::to_string(kModelSampleRate));
+    argv.push_back(std::to_string(sample_rate));
     argv.push_back("pipe:1");
     return argv;
 }
@@ -625,20 +625,21 @@ ProbeInfo VideoDemux::probe(std::stop_token stop) {
     return info;
 }
 
-void VideoDemux::open_audio(std::stop_token stop, std::optional<uint32_t> channel) {
+void VideoDemux::open_audio(std::stop_token stop, std::optional<uint32_t> channel,
+                            uint32_t sample_rate) {
     if (impl_->media_fd < 0) {
         throw ToolError("open_audio requires a memfd-backed VideoDemux");
     }
     impl_->stop_feeder_and_audio();
     impl_->audio = std::make_unique<ToolProcess>(
-        ToolKind::kFfmpeg, build_audio_argv(impl_->ffmpeg, kMediaPath, channel), impl_->media_fd,
-        -1, impl_->inactivity_timeout, std::move(stop));
+        ToolKind::kFfmpeg, build_audio_argv(impl_->ffmpeg, kMediaPath, channel, sample_rate),
+        impl_->media_fd, -1, impl_->inactivity_timeout, std::move(stop));
     impl_->audio->set_stderr_line_filter(is_output_timestamp_note);
     impl_->partial_sample.clear();
 }
 
 void VideoDemux::open_audio_from_pipe(ByteStream& stream, std::stop_token stop,
-                                      std::optional<uint32_t> channel) {
+                                      std::optional<uint32_t> channel, uint32_t sample_rate) {
     ensure_sigpipe_ignored();
     impl_->stop_feeder_and_audio();
     impl_->feeder_stop = std::stop_source{};
@@ -649,8 +650,8 @@ void VideoDemux::open_audio_from_pipe(ByteStream& stream, std::stop_token stop,
     }
     try {
         impl_->audio = std::make_unique<ToolProcess>(
-            ToolKind::kFfmpeg, build_audio_argv(impl_->ffmpeg, "pipe:0", channel), -1, in_pipe[0],
-            impl_->inactivity_timeout, stop);
+            ToolKind::kFfmpeg, build_audio_argv(impl_->ffmpeg, "pipe:0", channel, sample_rate),
+            -1, in_pipe[0], impl_->inactivity_timeout, stop);
     } catch (...) {
         ::close(in_pipe[0]);
         ::close(in_pipe[1]);

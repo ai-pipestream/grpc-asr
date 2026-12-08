@@ -70,7 +70,8 @@ ECAPA-TDNN speaker encoder,
 https://huggingface.co/speechbrain/spkrec-ecapa-voxceleb, Apache License
 2.0; SpeechBrain's VoxLingua107 spoken language classifier,
 https://huggingface.co/speechbrain/lang-id-voxlingua107-ecapa, Apache
-License 2.0) are downloaded by the
+License 2.0; LAION's CLAP, https://huggingface.co/laion/clap-htsat-unfused,
+Apache License 2.0) are downloaded by the
 operator from their publisher with scripts/fetch-audio-models.sh, which
 shows each model's licence and asks for an OK first, and are used under the
 publisher's licence. A model whose licence forbids commercial use is marked
@@ -85,7 +86,17 @@ published architecture (Desplanques et al., "ECAPA-TDNN: Emphasized Channel
 Attention, Propagation and Aggregation in TDNN Based Speaker Verification",
 arXiv 2005.07143) and checked against SpeechBrain's output; no SpeechBrain
 or PyTorch code is part of grpc-asr, and the publisher's checkpoints are
-read as data only (src/engine/torch_checkpoint.cpp).
+read as data only (src/engine/torch_checkpoint.cpp). The CLAP audio tower in
+src/engine/audio_embedding_model.cpp, with its Slaney mel filterbank in
+src/engine/audio_features.cpp, is this project's own as well, written from
+the published architecture (Wu et al., "Large-scale Contrastive
+Language-Audio Pretraining with Feature Fusion and Keyword-to-Caption
+Augmentation", arXiv 2211.06687; Chen et al., "HTS-AT: A Hierarchical
+Token-Semantic Audio Transformer for Sound Classification and Detection",
+arXiv 2202.00874; Liu et al., "Swin Transformer: Hierarchical Vision
+Transformer using Shifted Windows", arXiv 2103.14030) and checked against
+the output of the Hugging Face transformers library; no transformers or
+PyTorch code is part of grpc-asr.
 
 Every image states the license in its ai.pipestream.ffmpeg.license label
 and carries this file at /usr/share/doc/grpc-asr/NOTICE. Like any

@@ -42,9 +42,11 @@ non-speech token suppression), `channel_mode` (`MIXDOWN` or `PER_CHANNEL`),
 `remote` (allowlisted outbound OpenAI-compatible transcription), and
 `audio_events` (sound event tags from an audio model the server loaded; see
 3c), `speaker_embeddings` (a speaker embedding per window, from a
-speaker embedding model the server loaded; see 3c) and `language_id` (the
+speaker embedding model the server loaded; see 3c), `language_id` (the
 spoken language per window, from a spoken language model the server
-loaded; see 3c).
+loaded; see 3c) and `audio_embeddings` (a general audio embedding per
+window, from an audio embedding model the server loaded, which hears a
+48 kHz decode of its own; see 3c).
 
 Events, in order:
 
@@ -199,8 +201,8 @@ for CED), and the results leave on the same stream as the segments:
   memory, node placement, licence, origin and weights hash.
 
 Models are named in `GRPC_ASR_AUDIO_EVENT_MODELS` (and
-`GRPC_ASR_SPEAKER_EMBEDDING_MODELS` and `GRPC_ASR_LANGUAGE_ID_MODELS`,
-below) and loaded at startup on the
+`GRPC_ASR_SPEAKER_EMBEDDING_MODELS`, `GRPC_ASR_LANGUAGE_ID_MODELS` and
+`GRPC_ASR_AUDIO_EMBEDDING_MODELS`, below) and loaded at startup on the
 backend's device. The catalogue (`src/engine/audio_model_catalog.cpp`)
 pins each model's publisher repository, revision, file hashes and licence;
 the server loads only files with the pinned SHA-256 from
@@ -322,7 +324,77 @@ a reader who wants one answer is better placed to weigh the two. On the
 CPU backend the probabilities are SpeechBrain's to four decimals; on an
 OpenVINO device, in 16-bit floats, to about 0.01.
 
-The folded Document carries none of the three: the vendored Document
+General audio embeddings (`TranscribeOptions.audio_embeddings`, models in
+`GRPC_ASR_AUDIO_EMBEDDING_MODELS`) are the fourth task, and the first whose
+model does not hear the transcript's audio:
+
+- `AudioEmbeddingWindow` (response event 10): one per window, as soon as
+  its audio is decoded, with the window's time range and the model's 512
+  values scaled to unit length. `hop_ms` is the distance between window
+  starts, from 1000 to the window (10 s, the default); the end of the audio
+  is covered as for the speaker embeddings, and audio shorter than a window
+  is one window, filled the way the model's publisher fills a short clip
+  (repeated as often as it fits whole, then silence).
+- `TranscriptComplete.audio_embedding_summary`: model, window count,
+  dimensions, audio covered, hop, and the sample rate the model heard.
+- `AudioModelInfo.sample_rate_hz`: 48000 for this model, 16000 for the
+  others.
+
+The model (`src/engine/audio_embedding_model.cpp`) is the audio tower of
+`laion/clap-htsat-unfused`: an HTSAT, which is a Swin transformer over a
+64-band log-mel spectrogram, and the two-layer projection into the 512
+values CLAP shares between audio and text. One window is 10 s at 48 kHz:
+1001 frames of 64 bands (1024-point transform every 480 samples, Slaney's
+mel scale from 50 Hz to 14 kHz, decibels with no floor), each band
+normalized by the model's BatchNorm, the time axis stretched to 1024 frames
+with PyTorch's bicubic kernel, and the result cut into four pieces stacked
+along frequency: a 256 by 256 image. That runs on the CPU. The graph on the
+device starts at the 4 by 4 patches (4096 tokens of 96 channels) and holds
+four stages of 2, 2, 6 and 2 blocks at 96, 192, 384 and 768 channels, with
+a patch merging between stages, then the mean over the last 64 tokens and
+the projection: 424 compute nodes.
+
+A Swin block attends within 8 by 8 windows of tokens, and every other
+block shifts the grid by half a window first. On ggml that is: a reshape
+and a permutation to cut the grid into windows, one batched matrix product
+per window and head for the scores, the block's learned relative position
+bias added, softmax, a second product with the values, and the reverse
+reshape; the shift is `ggml_roll`. The bias is a weight tensor laid out per
+(key, query, head, window), built at load time from the checkpoint's bias
+table, and for a shifted block it also carries the -100 that keeps tokens
+from attending across the seam where the shifted grid wraps around, so the
+mask costs no graph node. The checkpoint's own `relative_position_index`
+is not used to gather (ggml's OpenVINO backend takes no integer weights);
+it is compared with the index this code computes, and a file that numbers
+the pairs another way is refused. Patch merging takes four neighbouring
+tokens in an order a reshape gives directly, with the columns of the
+merging weights regrouped to match at load. Everything is one graph of one
+size, as for the other models.
+
+The second decode is `media::AudioAtRate` (`src/media/audio_at_rate.h`):
+the same decoder as the transcript's (miniaudio in process, or an ffmpeg
+child over the pipe or the memfd), opened on the same uploaded bytes with
+only the output rate changed. The service pulls it in step with the
+transcription, on the transcription's thread: each time the transcriber
+has read a stretch of 16 kHz audio, the same stretch of the 48 kHz decode
+is read and fed to the embedder, a tenth of a second behind so that a
+resampler's look-ahead never waits for bytes the transcript did not need
+yet; the end of the audio closes the gap. Nothing is buffered beyond the
+embedder's two windows, the windows leave between the segments, and a slow
+reader holds both decodes back together. The alternatives were rejected:
+feeding the model the transcript's audio upsampled moves its embeddings
+(cosine 0.89 on average to those of the full-band audio, 0.75 at worst,
+measured with the transformers library's implementation and the published
+weights on 20 environmental sound clips), and
+decoding once at 48 kHz and resampling down for Whisper would change the
+audio every transcript is made from. The cost is one more decode of the
+media for the requests that ask for this model, and no cost for the others.
+
+On the CPU backend the embedding is the transformers library's to the
+sixth decimal; on an OpenVINO device, in 16-bit floats, to a cosine of
+0.99998.
+
+The folded Document carries none of the four: the vendored Document
 schema has no typed slot for sound events, for a vector of floats or for a
 second language reading, and nothing is written to a custom field or over
 the transcript's language in their place. They stay on the typed stream

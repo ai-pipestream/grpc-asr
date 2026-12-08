@@ -143,6 +143,8 @@ void metrics_record_audio_event_window(uint64_t duration_ns);
 void metrics_record_speaker_embedding_window(uint64_t duration_ns);
 // One window classified by a spoken language model, with its wall time.
 void metrics_record_language_id_window(uint64_t duration_ns);
+// One window embedded by an audio embedding model, with its wall time.
+void metrics_record_audio_embedding_window(uint64_t duration_ns);
 
 // Stream, resident-memory, latency, RTF, and child-process hooks.
 void metrics_inc_streams_active();

@@ -29,8 +29,9 @@
 #      streaming model, with the compute nodes of its encoder, predictor and
 #      joint graphs on the device, and more GPU memory in use than in step 4;
 #   6. with GRPC_ASR_AUDIO_EVENT_MODELS (e.g. "ced-base"),
-#      GRPC_ASR_SPEAKER_EMBEDDING_MODELS (e.g. "ecapa-voxceleb") or
-#      GRPC_ASR_LANGUAGE_ID_MODELS (e.g. "voxlingua107-ecapa") set, the
+#      GRPC_ASR_SPEAKER_EMBEDDING_MODELS (e.g. "ecapa-voxceleb"),
+#      GRPC_ASR_LANGUAGE_ID_MODELS (e.g. "voxlingua107-ecapa") or
+#      GRPC_ASR_AUDIO_EMBEDDING_MODELS (e.g. "clap-htsat-unfused") set, the
 #      models downloaded into <models-dir>/audio/ with
 #      scripts/fetch-audio-models.sh: each audio model must log that it
 #      loaded on CUDA<n> with every compute node on the device, its
@@ -187,9 +188,10 @@ if [ -n "${GRPC_ASR_PARAKEET_MODEL:-}" ]; then
   docker rm -f "$server" >/dev/null
 fi
 # Step 6: audio models beside Whisper, when GRPC_ASR_AUDIO_EVENT_MODELS,
-# GRPC_ASR_SPEAKER_EMBEDDING_MODELS or GRPC_ASR_LANGUAGE_ID_MODELS names
-# them. Same rule as Whisper: on the card, whole, or no startup.
-audio_models="${GRPC_ASR_AUDIO_EVENT_MODELS:-},${GRPC_ASR_SPEAKER_EMBEDDING_MODELS:-},${GRPC_ASR_LANGUAGE_ID_MODELS:-}"
+# GRPC_ASR_SPEAKER_EMBEDDING_MODELS, GRPC_ASR_LANGUAGE_ID_MODELS or
+# GRPC_ASR_AUDIO_EMBEDDING_MODELS names them. Same rule as Whisper: on the
+# card, whole, or no startup.
+audio_models="${GRPC_ASR_AUDIO_EVENT_MODELS:-},${GRPC_ASR_SPEAKER_EMBEDDING_MODELS:-},${GRPC_ASR_LANGUAGE_ID_MODELS:-},${GRPC_ASR_AUDIO_EMBEDDING_MODELS:-}"
 audio_models=${audio_models//,/ }
 if [ -n "${audio_models// /}" ]; then
   echo "== boot with the GPU and audio models: $audio_models"
@@ -197,6 +199,7 @@ if [ -n "${audio_models// /}" ]; then
     -e "GRPC_ASR_AUDIO_EVENT_MODELS=${GRPC_ASR_AUDIO_EVENT_MODELS:-}" \
     -e "GRPC_ASR_SPEAKER_EMBEDDING_MODELS=${GRPC_ASR_SPEAKER_EMBEDDING_MODELS:-}" \
     -e "GRPC_ASR_LANGUAGE_ID_MODELS=${GRPC_ASR_LANGUAGE_ID_MODELS:-}" \
+    -e "GRPC_ASR_AUDIO_EMBEDDING_MODELS=${GRPC_ASR_AUDIO_EMBEDDING_MODELS:-}" \
     --gpus all "$image" >/dev/null
   listening=false
   for _ in $(seq 1 600); do

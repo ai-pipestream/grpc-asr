@@ -93,10 +93,13 @@ struct AudioDecoder::Impl {
 };
 
 AudioDecoder::AudioDecoder(ByteStream& stream, bool header_declares_duration,
-                           bool preserve_channels)
+                           bool preserve_channels, uint32_t sample_rate)
     : impl_(std::make_unique<Impl>()) {
+    if (sample_rate == 0) {
+        throw std::invalid_argument("AudioDecoder needs an output sample rate");
+    }
     // First open with no conversion to learn the source format, then
-    // reopen converting to the model contract. Two inits are cheaper than
+    // reopen converting to the output contract. Two inits are cheaper than
     // poking miniaudio internals for the pre-conversion format.
     StreamCursor probe_cursor{&stream, 0};
     ma_decoder probe{};
@@ -119,7 +122,7 @@ AudioDecoder::AudioDecoder(ByteStream& stream, bool header_declares_duration,
     impl_->output_channels = out_channels;
     impl_->cursor = StreamCursor{&stream, 0};
     ma_decoder_config config =
-        ma_decoder_config_init(ma_format_f32, out_channels, kModelSampleRate);
+        ma_decoder_config_init(ma_format_f32, out_channels, sample_rate);
     result = ma_decoder_init(stream_read, stream_seek, &impl_->cursor, &config, &impl_->decoder);
     if (result != MA_SUCCESS) {
         throw DecodeError(std::string("cannot decode media: ") + ma_result_description(result));
@@ -135,7 +138,7 @@ AudioDecoder::AudioDecoder(ByteStream& stream, bool header_declares_duration,
     if (header_declares_duration || stream.is_complete()) {
         ma_uint64 total_frames = 0;
         if (ma_decoder_get_length_in_pcm_frames(&impl_->decoder, &total_frames) == MA_SUCCESS) {
-            info_.duration_ms = total_frames * 1000ULL / kModelSampleRate;
+            info_.duration_ms = total_frames * 1000ULL / sample_rate;
         }
     }
     // A length read from the header is a claim the decode can be held to;

@@ -10,6 +10,7 @@
 #include <stop_token>
 #include <string>
 
+#include "media/audio_decoder.h"
 #include "media/byte_stream.h"
 
 namespace asr::media {
@@ -91,14 +92,17 @@ class VideoDemux {
     ProbeInfo probe(std::stop_token stop = {});
 
     // Opens an ffmpeg child decoding the first audio track from the memfd to
-    // mono f32 PCM at 16 kHz. When `channel` is set, extracts only that 0-based
+    // mono f32 PCM at `sample_rate` (16 kHz, the model rate, unless a caller
+    // asks for another). When `channel` is set, extracts only that 0-based
     // source channel (`-af pan=mono|c0=c<N>`); otherwise mixes down (`-ac 1`).
-    void open_audio(std::stop_token stop = {}, std::optional<uint32_t> channel = std::nullopt);
+    void open_audio(std::stop_token stop = {}, std::optional<uint32_t> channel = std::nullopt,
+                    uint32_t sample_rate = kModelSampleRate);
 
     // Opens an ffmpeg child reading encoded bytes from `stream` via `pipe:0`
     // while the upload is still in flight.
     void open_audio_from_pipe(ByteStream& stream, std::stop_token stop = {},
-                              std::optional<uint32_t> channel = std::nullopt);
+                              std::optional<uint32_t> channel = std::nullopt,
+                              uint32_t sample_rate = kModelSampleRate);
 
     size_t read_audio(float* out, size_t max_samples);
 

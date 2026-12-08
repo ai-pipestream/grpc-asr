@@ -199,6 +199,26 @@ message TranscribeOptions {
   // options are out of range. Not available with `remote`, which decodes
   // no audio here (INVALID_ARGUMENT).
   LanguageIdOptions language_id = 25;
+
+  // Emit a general audio embedding (a vector that is close for two
+  // stretches that sound alike, whatever they hold: speech, music, an
+  // engine, rain) for every stretch of the audio, beside the transcript.
+  // Setting this message turns it on: the server runs an audio embedding
+  // model over the media's audio and emits one AudioEmbeddingWindow per
+  // stretch as it is decoded, then an AudioEmbeddingSummary on the trailer.
+  //
+  // The model does not hear the 16 kHz audio the transcript is made from.
+  // It was trained on a wider band (48 kHz for CLAP;
+  // AudioModelInfo.sample_rate_hz), so the server decodes the media a
+  // second time at that rate for it, from the same bytes. The transcript's
+  // audio is not changed by this.
+  //
+  // Requires an audio embedding model on the server
+  // (GetServiceInfoResponse.audio_models); FAILED_PRECONDITION when none is
+  // loaded, INVALID_ARGUMENT when the named model is not loaded or the
+  // options are out of range. Not available with `remote`, which decodes
+  // no audio here (INVALID_ARGUMENT).
+  AudioEmbeddingOptions audio_embeddings = 26;
 }
 
 // What to tag and how much of it to report. Every field has a server
@@ -248,6 +268,22 @@ message LanguageIdOptions {
   // the server default of 5; more than the model has languages fails with
   // INVALID_ARGUMENT.
   uint32 top_k = 2;
+}
+
+// Which model embeds the audio and how closely its windows are spaced.
+// Every field has a server default, so an empty message is a complete
+// request.
+message AudioEmbeddingOptions {
+  // Audio embedding model id, e.g. "clap-htsat-unfused". Empty means the
+  // first model in the server's GRPC_ASR_AUDIO_EMBEDDING_MODELS list. An id
+  // the server did not load fails with INVALID_ARGUMENT, never a download.
+  string model = 1;
+  // Distance between the starts of two consecutive windows, in
+  // milliseconds. Zero means the model's window length (10000 ms for
+  // CLAP), so the windows tile the audio; less makes them overlap, for a
+  // finer time resolution at the cost of one inference per hop. From 1000
+  // to the window length; anything else fails with INVALID_ARGUMENT.
+  uint32 hop_ms = 2;
 }
 
 // Decoder settings for the local whisper.cpp engine.
@@ -608,7 +644,48 @@ message TranscribeResponse {
     // TranscribeOptions.language_id was set. Windows arrive as the audio
     // is decoded, in time order per channel.
     LanguageIdWindow language_id = 9;
+    // The audio embedding of one stretch of the audio, only when
+    // TranscribeOptions.audio_embeddings was set. Windows arrive as the
+    // audio is decoded, in time order per channel.
+    AudioEmbeddingWindow audio_embedding = 10;
   }
+}
+
+// The audio embedding of one stretch of audio: where the stretch lies in
+// the space the model shares between sounds and their descriptions.
+//
+// The model embeds whatever the stretch holds, speech and silence
+// included. Two embeddings of one model are compared by their dot product
+// (they have unit length, so that is their cosine similarity): near 1 for
+// stretches that sound alike. For CLAP the same holds between an embedding
+// and a text embedded by the text tower of the same published model
+// (AudioModelInfo.source_url), which is how a sound is found by a
+// description of it; this service runs the audio tower only.
+message AudioEmbeddingWindow {
+  // Zero-based window index, counted per channel.
+  uint32 index = 1;
+  // Window start in milliseconds from the beginning of the media.
+  uint64 start_ms = 2;
+  // Window end in milliseconds from the beginning of the media. A window
+  // is as long as the model's input (10000 ms for CLAP). Two exceptions,
+  // both at the end of the audio: the last window ends where the audio
+  // does and starts one window length before that, so it overlaps the one
+  // before it when the audio is not a whole number of hops long; and audio
+  // shorter than one window gives a single window as long as the audio,
+  // embedded the way the model's publisher prepares a short clip (for
+  // CLAP, repeated as often as it fits whole, then silence).
+  uint64 end_ms = 3;
+  // The embedding, as many values as the model has dimensions (512 for
+  // CLAP; AudioModelInfo.embedding_dimensions), scaled to unit length as
+  // the model's publisher compares them. Embeddings of different models
+  // are not comparable.
+  repeated float values = 4;
+  // Zero-based source channel the window was decoded from; only set under
+  // CHANNEL_MODE_PER_CHANNEL.
+  optional uint32 channel = 5;
+  // Id of the model that produced the embedding, e.g.
+  // "clap-htsat-unfused".
+  string model = 6;
 }
 
 // What a spoken language model makes of one stretch of audio.
@@ -909,6 +986,34 @@ message TranscriptComplete {
   // The spoken language over the whole media, only when
   // TranscribeOptions.language_id was set.
   LanguageIdSummary language_id_summary = 12;
+  // What the stream's AudioEmbeddingWindow events add up to, only when
+  // TranscribeOptions.audio_embeddings was set.
+  AudioEmbeddingSummary audio_embedding_summary = 13;
+}
+
+// The audio embeddings of a whole media: how many AudioEmbeddingWindow
+// events the stream carried (every channel under CHANNEL_MODE_PER_CHANNEL)
+// and what they are. A reader that counted fewer lost events.
+message AudioEmbeddingSummary {
+  // Id of the model that produced the embeddings, e.g.
+  // "clap-htsat-unfused".
+  string model = 1;
+  // Number of AudioEmbeddingWindow events the stream carried.
+  uint32 window_count = 2;
+  // Number of values in each embedding.
+  uint32 dimensions = 3;
+  // Audio the windows were cut from, in milliseconds, summed over
+  // channels. Overlapping windows do not count their overlap twice.
+  uint64 embedded_duration_ms = 4;
+  // Distance between the starts of two consecutive windows, in
+  // milliseconds: AudioEmbeddingOptions.hop_ms after the default.
+  uint32 hop_ms = 5;
+  // The sample rate the audio was decoded at for the model, in Hz (48000
+  // for CLAP). MediaInfo.sample_rate_hz is the media's own: when that is
+  // lower, the model heard audio with nothing above half the media's rate,
+  // and its embeddings are not those of a full-band recording of the same
+  // sound.
+  uint32 sample_rate_hz = 6;
 }
 
 // The spoken language of a whole media, from its LanguageIdWindow events
@@ -1095,6 +1200,8 @@ enum AudioModelTask {
   AUDIO_MODEL_TASK_SPEAKER_EMBEDDING = 2;
   // The spoken language per window (LanguageIdWindow).
   AUDIO_MODEL_TASK_LANGUAGE_ID = 3;
+  // A general audio embedding per window (AudioEmbeddingWindow).
+  AUDIO_MODEL_TASK_AUDIO_EMBEDDING = 4;
 }
 
 // One audio model the server loaded: what it is, where it runs, what it
@@ -1137,8 +1244,12 @@ message AudioModelInfo {
   // that produce no embedding.
   uint32 embedding_dimensions = 13;
   // Length of the model's input window in milliseconds (10120 for CED,
-  // 3000 for ECAPA).
+  // 3000 for ECAPA, 10000 for CLAP).
   uint32 window_ms = 14;
+  // The sample rate of the audio the model hears, in Hz: 16000 for the
+  // models that share the transcript's decoded audio, 48000 for CLAP,
+  // which gets a decode of its own at that rate.
+  uint32 sample_rate_hz = 15;
 }
 
 // Frontend advertisement. Same shape in every ai-pipestream grpc service:

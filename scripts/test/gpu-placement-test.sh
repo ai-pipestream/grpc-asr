@@ -35,8 +35,9 @@
 #      so a graph that quietly ran on CPU shows up as either a placement
 #      failure or an idle engine;
 #   5. with GRPC_ASR_AUDIO_EVENT_MODELS (e.g. "ced-base"),
-#      GRPC_ASR_SPEAKER_EMBEDDING_MODELS (e.g. "ecapa-voxceleb") or
-#      GRPC_ASR_LANGUAGE_ID_MODELS (e.g. "voxlingua107-ecapa") set, the
+#      GRPC_ASR_SPEAKER_EMBEDDING_MODELS (e.g. "ecapa-voxceleb"),
+#      GRPC_ASR_LANGUAGE_ID_MODELS (e.g. "voxlingua107-ecapa") or
+#      GRPC_ASR_AUDIO_EMBEDDING_MODELS (e.g. "clap-htsat-unfused") set, the
 #      models downloaded into <models-dir>/audio/ with
 #      scripts/fetch-audio-models.sh, in the same two boots: each audio
 #      model must log that it loaded on
@@ -80,7 +81,9 @@ base_env=(-e GRPC_ASR_BACKEND=openvino -e GRPC_ASR_OPENVINO_MODE=full
   base_env+=(-e "GRPC_ASR_SPEAKER_EMBEDDING_MODELS=$GRPC_ASR_SPEAKER_EMBEDDING_MODELS")
 [ -z "${GRPC_ASR_LANGUAGE_ID_MODELS:-}" ] ||
   base_env+=(-e "GRPC_ASR_LANGUAGE_ID_MODELS=$GRPC_ASR_LANGUAGE_ID_MODELS")
-audio_models="${GRPC_ASR_AUDIO_EVENT_MODELS:-},${GRPC_ASR_SPEAKER_EMBEDDING_MODELS:-},${GRPC_ASR_LANGUAGE_ID_MODELS:-}"
+[ -z "${GRPC_ASR_AUDIO_EMBEDDING_MODELS:-}" ] ||
+  base_env+=(-e "GRPC_ASR_AUDIO_EMBEDDING_MODELS=$GRPC_ASR_AUDIO_EMBEDDING_MODELS")
+audio_models="${GRPC_ASR_AUDIO_EVENT_MODELS:-},${GRPC_ASR_SPEAKER_EMBEDDING_MODELS:-},${GRPC_ASR_LANGUAGE_ID_MODELS:-},${GRPC_ASR_AUDIO_EMBEDDING_MODELS:-}"
 audio_models=${audio_models//,/ }
 docker volume create "$cache" >/dev/null
 run_args=(--read-only --tmpfs /tmp -v "$models:/models:ro" -v "$cache:/var/cache/openvino")

@@ -73,7 +73,9 @@ variants); weights are files on disk, not a pip extra.
 Audio tagging runs here too, over the same decoded audio: small audio
 models (sound event tags, speaker embeddings, spoken language
 identification) on the same device as
-Whisper, streamed as typed events beside the segments. Their weights are downloaded by the
+Whisper, streamed as typed events beside the segments. A general audio
+embedding model (CLAP's audio tower) runs there as well, over a second
+decode of the media at the 48 kHz it was trained on. Their weights are downloaded by the
 operator from the publisher after accepting the licence and are never part
 of an image.
 

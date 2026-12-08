@@ -21,6 +21,26 @@ double mel_to_hz(double mel) {
     return 700.0 * (std::pow(10.0, mel / 2595.0) - 1.0);
 }
 
+// Slaney's mel scale, as librosa's default and transformers'
+// mel_scale="slaney": 200/3 Hz a mel below 1 kHz, logarithmic above.
+constexpr double kSlaneyHzPerMel = 200.0 / 3.0;
+constexpr double kSlaneyLogStartHz = 1000.0;
+constexpr double kSlaneyLogStartMel = kSlaneyLogStartHz / kSlaneyHzPerMel;
+// 27 / ln(6.4) mels per natural-log unit of frequency.
+const double kSlaneyLogStep = 27.0 / std::log(6.4);
+
+double slaney_hz_to_mel(double hz) {
+    return hz < kSlaneyLogStartHz
+               ? hz / kSlaneyHzPerMel
+               : kSlaneyLogStartMel + std::log(hz / kSlaneyLogStartHz) * kSlaneyLogStep;
+}
+
+double slaney_mel_to_hz(double mel) {
+    return mel < kSlaneyLogStartMel
+               ? mel * kSlaneyHzPerMel
+               : kSlaneyLogStartHz * std::exp((mel - kSlaneyLogStartMel) / kSlaneyLogStep);
+}
+
 }  // namespace
 
 LogMelFrontend::LogMelFrontend(const LogMelConfig& config) : config_(config) {
@@ -46,20 +66,25 @@ LogMelFrontend::LogMelFrontend(const LogMelConfig& config) : config_(config) {
                                  static_cast<double>(n_fft)));
     }
 
-    // torchaudio.functional.melscale_fbanks(norm=None, mel_scale="htk").
+    // torchaudio.functional.melscale_fbanks(norm=None, mel_scale="htk"),
+    // or the same triangles on Slaney's scale with norm="slaney".
+    const bool slaney = config_.filters == MelFilters::kSlaney;
     const size_t n_freqs = n_fft / 2 + 1;
-    const double mel_min = hz_to_mel(config_.f_min);
-    const double mel_max = hz_to_mel(config_.f_max);
+    const double mel_min = slaney ? slaney_hz_to_mel(config_.f_min) : hz_to_mel(config_.f_min);
+    const double mel_max = slaney ? slaney_hz_to_mel(config_.f_max) : hz_to_mel(config_.f_max);
     std::vector<double> points(config_.n_mels + 2);
     for (size_t i = 0; i < points.size(); i++) {
-        points[i] = mel_to_hz(mel_min + (mel_max - mel_min) * static_cast<double>(i) /
-                                            static_cast<double>(config_.n_mels + 1));
+        const double mel = mel_min + (mel_max - mel_min) * static_cast<double>(i) /
+                                         static_cast<double>(config_.n_mels + 1);
+        points[i] = slaney ? slaney_mel_to_hz(mel) : mel_to_hz(mel);
     }
     filters_.resize(config_.n_mels);
     for (size_t m = 0; m < config_.n_mels; m++) {
         const double lower = points[m];
         const double center = points[m + 1];
         const double upper = points[m + 2];
+        // Slaney's normalization: each filter has the same area.
+        const double height = slaney ? 2.0 / (upper - lower) : 1.0;
         Filter& filter = filters_[m];
         bool started = false;
         for (size_t bin = 0; bin < n_freqs; bin++) {
@@ -77,7 +102,7 @@ LogMelFrontend::LogMelFrontend(const LogMelConfig& config) : config_(config) {
                 filter.first_bin = bin;
                 started = true;
             }
-            filter.weights.push_back(static_cast<float>(weight));
+            filter.weights.push_back(static_cast<float>(weight * height));
         }
     }
 
@@ -169,9 +194,11 @@ LogMel LogMelFrontend::compute(std::span<const float> pcm) const {
             loudest = std::max(loudest, db);
         }
     }
-    const float floor = loudest - static_cast<float>(config_.top_db);
-    for (float& value : mel.data) {
-        value = std::max(value, floor);
+    if (config_.top_db.has_value()) {
+        const float floor = loudest - static_cast<float>(*config_.top_db);
+        for (float& value : mel.data) {
+            value = std::max(value, floor);
+        }
     }
     return mel;
 }

@@ -11,6 +11,7 @@ enum class AudioModelTask {
     kEventTags,
     kSpeakerEmbedding,
     kLanguageId,
+    kAudioEmbedding,
 };
 
 // One published audio model this build knows how to run: where its weights

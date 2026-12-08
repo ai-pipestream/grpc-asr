@@ -106,6 +106,8 @@ struct GlobalTelemetry {
     std::atomic<uint64_t> speaker_embedding_inference_ns{0};
     std::atomic<uint64_t> language_id_windows{0};
     std::atomic<uint64_t> language_id_inference_ns{0};
+    std::atomic<uint64_t> audio_embedding_windows{0};
+    std::atomic<uint64_t> audio_embedding_inference_ns{0};
     std::atomic<uint32_t> last_window_seconds{0};
 
     std::array<std::atomic<uint64_t>, static_cast<size_t>(StreamEndResult::kCount)> stream_ends{};
@@ -328,6 +330,11 @@ void metrics_record_speaker_embedding_window(uint64_t duration_ns) {
 void metrics_record_language_id_window(uint64_t duration_ns) {
     telemetry().language_id_windows.fetch_add(1, std::memory_order_relaxed);
     telemetry().language_id_inference_ns.fetch_add(duration_ns, std::memory_order_relaxed);
+}
+
+void metrics_record_audio_embedding_window(uint64_t duration_ns) {
+    telemetry().audio_embedding_windows.fetch_add(1, std::memory_order_relaxed);
+    telemetry().audio_embedding_inference_ns.fetch_add(duration_ns, std::memory_order_relaxed);
 }
 
 void metrics_inc_streams_active() {
@@ -626,6 +633,18 @@ std::string render_prometheus_metrics() {
            "# TYPE grpc_asr_language_id_inference_seconds_total counter\n"
         << "grpc_asr_language_id_inference_seconds_total "
         << (static_cast<double>(t.language_id_inference_ns.load(std::memory_order_relaxed)) / 1e9)
+        << '\n'
+        << "# HELP grpc_asr_audio_embedding_windows_total Audio windows embedded by an audio "
+           "embedding model.\n"
+           "# TYPE grpc_asr_audio_embedding_windows_total counter\n"
+        << "grpc_asr_audio_embedding_windows_total "
+        << t.audio_embedding_windows.load(std::memory_order_relaxed) << '\n'
+        << "# HELP grpc_asr_audio_embedding_inference_seconds_total Wall time spent embedding "
+           "audio windows, front end and queueing included.\n"
+           "# TYPE grpc_asr_audio_embedding_inference_seconds_total counter\n"
+        << "grpc_asr_audio_embedding_inference_seconds_total "
+        << (static_cast<double>(t.audio_embedding_inference_ns.load(std::memory_order_relaxed)) /
+            1e9)
         << '\n';
 
     out << "# HELP grpc_asr_window_seconds_last Effective PCM window seconds used by the last stream.\n"

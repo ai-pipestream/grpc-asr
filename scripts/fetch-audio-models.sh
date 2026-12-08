@@ -35,6 +35,7 @@ pin ced-small|mispeech/ced-small|06bb40c5ec089e96867ebc5246be02441f4a71e4|model.
 pin ced-base|mispeech/ced-base|db3e14a8db4c21b56b165261c39649741a900e7f|model.safetensors|314935693ed1dcef07576ca0c41277c51c642f3847bc5eb03918c5277eb79af9|config.json|ac55e3cecfd75f3cd2e1b1a22ad3f74b4b197655efd7e3a14dd5228293b32dfb|||Apache-2.0|false|sound event tags
 pin ecapa-voxceleb|speechbrain/spkrec-ecapa-voxceleb|0f99f2d0ebe89ac095bcc5903c4dd8f72b367286|embedding_model.ckpt|0575cb64845e6b9a10db9bcb74d5ac32b326b8dc90352671d345e2ee3d0126a2|||||Apache-2.0|false|speaker embeddings
 pin voxlingua107-ecapa|speechbrain/lang-id-voxlingua107-ecapa|0253049ae131d6a4be1c4f0d8b0ff483a0f8c8e9|embedding_model.ckpt|ab750d5c06d713477045fa798fab5d33e959dbc0dfe4de510a9a47844c79a19a|label_encoder.txt|9f566d83c4f19168be4a0bf86c0c7dac7d3264a95105bcbf33a7c32b83ccc17f|classifier.ckpt|a50d9024ff58d317031c9787d4c6c614d454a87a8ef32f9d36338cd3ff57adbc|Apache-2.0|false|spoken language
+pin clap-htsat-unfused|laion/clap-htsat-unfused|8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a|pytorch_model.bin|1cd3c601bc4afe0fa87be3de4c13dd2cfadd249fac1e29acf74a9b296c3219bb|||||Apache-2.0|false|audio embeddings
 PINS
 }
 
@@ -158,6 +159,7 @@ case "$task" in
   "sound event tags") setting=GRPC_ASR_AUDIO_EVENT_MODELS ;;
   "speaker embeddings") setting=GRPC_ASR_SPEAKER_EMBEDDING_MODELS ;;
   "spoken language") setting=GRPC_ASR_LANGUAGE_ID_MODELS ;;
+  "audio embeddings") setting=GRPC_ASR_AUDIO_EMBEDDING_MODELS ;;
   *) echo "fetch-audio-models: no server setting is known for task '$task'" >&2; exit 1 ;;
 esac
 echo "fetch-audio-models: $model is in $destination; serve it with" \

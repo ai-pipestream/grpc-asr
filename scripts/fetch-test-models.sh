@@ -26,3 +26,6 @@ fetch ggml-parakeet-tdt-0.6b-v3-q8_0.bin https://huggingface.co/ggml-org/parakee
 # And the spoken language tests run SpeechBrain's VoxLingua107 ECAPA
 # (Apache-2.0).
 "$(dirname "$0")/fetch-audio-models.sh" --accept-license voxlingua107-ecapa "$destination"
+# And the audio embedding tests run LAION's CLAP (Apache-2.0): one 586 MiB
+# file, of which the server reads the audio tower.
+"$(dirname "$0")/fetch-audio-models.sh" --accept-license clap-htsat-unfused "$destination"

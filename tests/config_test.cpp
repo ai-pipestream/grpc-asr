@@ -22,6 +22,7 @@ void clear_env() {
           "GRPC_ASR_OPENVINO_MODE", "GRPC_ASR_OPENVINO_DEVICE", "GRPC_ASR_OPENVINO_CACHE_DIR",
           "GRPC_ASR_MODELS_DIR", "GRPC_ASR_MODELS", "GRPC_ASR_AUDIO_EVENT_MODELS",
           "GRPC_ASR_SPEAKER_EMBEDDING_MODELS", "GRPC_ASR_LANGUAGE_ID_MODELS",
+          "GRPC_ASR_AUDIO_EMBEDDING_MODELS",
           "GRPC_ASR_CONCURRENCY",
           "GRPC_ASR_WARMUP", "GRPC_ASR_QUEUE_TIMEOUT_SECONDS",
           "GRPC_ASR_MAX_MEDIA_BYTES", "GRPC_ASR_MAX_DURATION_SECONDS",
@@ -329,6 +330,31 @@ void verify_language_id_models() {
             "a spoken language model named twice fails loud");
 }
 
+// GRPC_ASR_AUDIO_EMBEDDING_MODELS is the fourth list, under the same rules.
+void verify_audio_embedding_models() {
+    clear_env();
+    require(load_config_from_env().audio_embedding_models.empty(),
+            "no audio embedding model is loaded unless one is named");
+    ::setenv("GRPC_ASR_AUDIO_EMBEDDING_MODELS", "", 1);
+    require(load_config_from_env().audio_embedding_models.empty(),
+            "an empty GRPC_ASR_AUDIO_EMBEDDING_MODELS turns audio embeddings off cleanly");
+    ::setenv("GRPC_ASR_AUDIO_EMBEDDING_MODELS", " clap-htsat-unfused ,", 1);
+    ::setenv("GRPC_ASR_LANGUAGE_ID_MODELS", "voxlingua107-ecapa", 1);
+    const Config config = load_config_from_env();
+    require(config.audio_embedding_models.size() == 1 &&
+                config.audio_embedding_models[0] == "clap-htsat-unfused",
+            "audio embedding models trimmed and split");
+    require(config.language_id_models.size() == 1 &&
+                config.language_id_models[0] == "voxlingua107-ecapa" &&
+                config.audio_event_models.empty() && config.speaker_embedding_models.empty(),
+            "the four lists are separate");
+    ::unsetenv("GRPC_ASR_LANGUAGE_ID_MODELS");
+    require(rejects("GRPC_ASR_AUDIO_EMBEDDING_MODELS", " , "),
+            "a list naming no audio embedding model fails loud");
+    require(rejects("GRPC_ASR_AUDIO_EMBEDDING_MODELS", "clap-htsat-unfused,clap-htsat-unfused"),
+            "an audio embedding model named twice fails loud");
+}
+
 }  // namespace
 
 int main() {
@@ -336,6 +362,7 @@ int main() {
         verify_audio_event_models();
         verify_speaker_embedding_models();
         verify_language_id_models();
+        verify_audio_embedding_models();
         verify_defaults();
         verify_overrides();
         verify_models_list();
