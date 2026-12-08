@@ -201,6 +201,103 @@ std::vector<float> decode_pcm(const std::string& media) {
     return pcm;
 }
 
+// whisper pads every window to its 30 s analysis frame and can place a
+// segment or word end inside that padding: the 11 s fixture alone used to
+// publish end_ms=12400. No published time, partial or final, may pass the
+// PCM the source had supplied when it was emitted, with or without a
+// leading delay, in one window or across a window cut.
+void verify_valid_pcm_bounds(const std::string& jfk) {
+    const std::vector<float> speech = decode_pcm(jfk);
+    struct Published {
+        EngineSegment segment;
+        bool is_final = false;
+        uint64_t available_ms = 0;
+    };
+    for (const size_t window_seconds : {size_t{10}, size_t{30}}) {
+        for (const size_t delay_ms : {size_t{0}, size_t{500}}) {
+            // The delay is leading silence, so the fixture still ends on
+            // speech: nothing trails it to absorb an overshoot.
+            std::vector<float> pcm(delay_ms * asr::media::kModelSampleRate / 1000, 0.0f);
+            pcm.insert(pcm.end(), speech.begin(), speech.end());
+            const uint64_t duration_ms = pcm.size() * 1000ULL / asr::media::kModelSampleRate;
+            for (const bool word_timestamps : {false, true}) {
+                EngineOptions options;
+                options.language = "en";
+                options.threads = 2;
+                options.window_seconds = window_seconds;
+                options.word_timestamps = word_timestamps;
+                size_t position = 0;
+                std::vector<Published> events;
+                const EngineResult result = Transcriber::run(
+                    g_ctx, g_state, options,
+                    [&](float* out, size_t max_samples) {
+                        const size_t count = std::min(max_samples, pcm.size() - position);
+                        std::copy_n(pcm.data() + position, count, out);
+                        position += count;
+                        return count;
+                    },
+                    [&](const EngineSegment& segment, bool is_final) {
+                        events.push_back(
+                            {segment, is_final,
+                             position * 1000ULL / asr::media::kModelSampleRate});
+                        return true;
+                    });
+                require(!result.aborted && result.duration_ms == duration_ms,
+                        "the trailer reports the consumed PCM duration");
+
+                const std::string where = " (window=" + std::to_string(window_seconds) +
+                                          "s delay=" + std::to_string(delay_ms) +
+                                          "ms words=" + (word_timestamps ? "on" : "off") + ")";
+                std::string transcript;
+                uint64_t previous_final_start = 0;
+                size_t finals = 0;
+                for (const Published& event : events) {
+                    const EngineSegment& segment = event.segment;
+                    require(segment.start_ms <= segment.end_ms &&
+                                segment.end_ms <= event.available_ms,
+                            "segment time passes the supplied PCM: start=" +
+                                std::to_string(segment.start_ms) +
+                                " end=" + std::to_string(segment.end_ms) +
+                                " available=" + std::to_string(event.available_ms) + where);
+                    uint64_t previous_word_start = segment.start_ms;
+                    for (const auto& word : segment.words) {
+                        require(word.start_ms >= previous_word_start &&
+                                    word.start_ms <= word.end_ms &&
+                                    word.end_ms <= segment.end_ms,
+                                "word '" + word.text + "' leaves its segment: " +
+                                    std::to_string(word.start_ms) + ".." +
+                                    std::to_string(word.end_ms) + " in " +
+                                    std::to_string(segment.start_ms) + ".." +
+                                    std::to_string(segment.end_ms) + where);
+                        previous_word_start = word.start_ms;
+                    }
+                    if (event.is_final) {
+                        require(segment.start_ms >= previous_final_start,
+                                "final segments stay in time order" + where);
+                        previous_final_start = segment.start_ms;
+                        transcript += segment.text;
+                        finals++;
+                    }
+                }
+                require(finals > 0, "the fixture produced final segments" + where);
+                require(!word_timestamps ||
+                            std::ranges::any_of(events,
+                                                [](const Published& event) {
+                                                    return !event.segment.words.empty();
+                                                }),
+                        "word timestamps were produced" + where);
+                // Bounding times must leave the text alone.
+                const std::string text = lower(transcript);
+                require(text.find("my fellow americans") != std::string::npos &&
+                            text.find("what your country can do for you") != std::string::npos &&
+                            text.find("can do for your country") != std::string::npos,
+                        "bounded times keep the fixture's transcript" + where + ": " +
+                            transcript);
+            }
+        }
+    }
+}
+
 void verify_empty_windows_before_speech(const std::string& jfk) {
     // 25 s of low hiss, then the spoken fixture, through 10 s windows.
     // whisper's no-speech gate decodes a speech-free window like the
@@ -639,6 +736,7 @@ int main() {
     try {
         verify_jfk(jfk);
         verify_word_timestamps(jfk);
+        verify_valid_pcm_bounds(jfk);
         verify_speaker_labels(jfk);
         verify_silence();
         verify_empty_windows_before_speech(jfk);
