@@ -213,8 +213,16 @@ BatchNorm run on the CPU, and the patch projection, the twelve transformer
 blocks, the pooling and the classifier run on the device. A warmup inference
 must place every compute node there or startup fails;
 `grpc_asr_audio_model_off_device_nodes_total` counts any that move later.
-The tail window runs at its own length, which the model's separable time
-and frequency position embeddings allow.
+Every window runs the same graph, sized for a full window. A shorter tail
+window fills the first tokens; the rest are padding that an attention bias
+keeps every token from attending to and that the pooling leaves out, so the
+scores are the reference's at the tail's own length (which the model's
+separable time and frequency position embeddings allow) while the device
+compiles and holds one graph. A graph per length cost the Arc B70 about
+180 MiB of card memory for each new tail length of ced-base, never
+returned. Keys and values enter the attention node as half floats, the form
+ggml's CUDA and OpenVINO attention both take, and every weight tensor has a
+name of its own, which the OpenVINO backend keys its constants by.
 
 The folded Document does not carry the tags: the vendored Document schema
 has no typed slot for sound events, and nothing is written to a custom

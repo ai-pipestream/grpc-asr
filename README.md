@@ -413,7 +413,7 @@ on that device or the server does not start, and the log says what was
 loaded where:
 
 ```text
-grpc-asr audio model loaded: ced-base (sound event tags, 527 classes) on CUDA0 (NVIDIA GeForce RTX 4080 SUPER); weights 327.5 MiB and working memory 4.7 MiB on the device; compute nodes on the device: 277/277; warmup 406ms
+grpc-asr audio model loaded: ced-base (sound event tags, 527 classes) on CUDA0 (NVIDIA GeForce RTX 4080 SUPER); weights 327.5 MiB and working memory 4.7 MiB on the device; compute nodes on the device: 301/301; warmup 406ms
 ```
 
 The log-mel front end (an FFT over the window) and the sigmoid over the 527

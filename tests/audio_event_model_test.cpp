@@ -21,13 +21,20 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <print>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
+
+#include <unistd.h>
 
 #include "engine/audio_model_catalog.h"
 #include "engine/placement.h"
@@ -212,6 +219,51 @@ constexpr ModelCase kBase{
                     {72, "Animal", 0.054862}},
 };
 
+// Resident memory of this process in bytes, 0 where /proc does not say.
+uint64_t resident_bytes() {
+    std::ifstream statm("/proc/self/statm");
+    uint64_t total_pages = 0;
+    uint64_t resident_pages = 0;
+    if (!(statm >> total_pages >> resident_pages)) {
+        return 0;
+    }
+    return resident_pages * static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+}
+
+// Memory this process holds on DRM graphics devices in bytes, from the
+// kernel's per-client accounting in /proc/self/fdinfo (the xe and i915
+// drivers of Intel GPUs report it): the drm-total-<region> lines of each
+// DRM client, each client counted once. 0 where no open file is a DRM
+// client that reports them, as under CUDA and on a CPU.
+uint64_t drm_device_bytes() {
+    std::error_code error;
+    std::set<std::string> clients;
+    uint64_t total = 0;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fdinfo", error)) {
+        std::ifstream info(entry.path());
+        std::string line;
+        std::string client;
+        uint64_t held = 0;
+        while (std::getline(info, line)) {
+            std::istringstream fields(line);
+            std::string key;
+            fields >> key;
+            if (key == "drm-client-id:") {
+                fields >> client;
+            } else if (key.starts_with("drm-total-")) {
+                uint64_t amount = 0;
+                std::string unit;
+                fields >> amount >> unit;
+                held += unit == "KiB" ? amount << 10 : unit == "MiB" ? amount << 20 : amount;
+            }
+        }
+        if (!client.empty() && clients.insert(client).second) {
+            total += held;
+        }
+    }
+    return total;
+}
+
 void verify_real_model(const std::string& models_dir, const std::vector<float>& jfk,
                        const ModelCase& expected) {
     const std::string id = expected.id;
@@ -244,8 +296,10 @@ void verify_real_model(const std::string& models_dir, const std::vector<float>& 
 
     verify_scores(model.score(pcm.first(161920)), model.labels(), expected.full_window,
                   id + " full window");
-    // The tail runs at its own length (89 frames, 5 patches in time), which
-    // the reference handles by using the first 5 time positions.
+    // The tail is 89 frames, 5 patches in time; the reference runs it at
+    // that length with the first 5 time positions. Here it is the first 20
+    // tokens of the one graph every window runs, the rest masked out, and
+    // the scores are the reference's.
     verify_scores(model.score(pcm.subspan(161920)), model.labels(), expected.tail_window,
                   id + " tail window");
 
@@ -263,6 +317,38 @@ void verify_real_model(const std::string& models_dir, const std::vector<float>& 
     const std::vector<float> too_long(161921, 0.0f);
     require(!thrown_by([&] { (void)model.score(too_long); }).empty(),
             "a window longer than the model's input is refused");
+
+    // Every window length costs the same memory: one graph serves them
+    // all. A graph per length is a compiled model per length on OpenVINO,
+    // each with its own copy of the weights, kept for the life of the
+    // process: 16 lengths would hold 16 more copies, in host memory on the
+    // CPU device and on the card on a GPU, where one more is already too
+    // many.
+    const size_t column = 16 * 160;
+    for (size_t columns = 1; columns <= 2; columns++) {
+        (void)model.score(pcm.first(columns * column));
+    }
+    const uint64_t resident_before = resident_bytes();
+    const uint64_t device_before = drm_device_bytes();
+    for (size_t columns = 3; columns <= 18; columns++) {
+        require(model.score(pcm.first(columns * column)).size() == 527,
+                std::to_string(columns) + " patch columns are scored");
+    }
+    const uint64_t resident_after = resident_bytes();
+    const uint64_t device_after = drm_device_bytes();
+    const uint64_t resident_grown =
+        resident_after > resident_before ? resident_after - resident_before : 0;
+    const uint64_t device_grown = device_after > device_before ? device_after - device_before : 0;
+    std::println("audio-event-model-test: {} on {}: 16 more window lengths grew the process by {} "
+                 "bytes (to {}) and its graphics device memory by {} bytes (to {})",
+                 id, model.device_label(), resident_grown, resident_after, device_grown,
+                 device_after);
+    require(resident_grown < model.weights_bytes() && device_grown < model.weights_bytes(),
+            id + ": 16 more window lengths grew the process by " + std::to_string(resident_grown) +
+                " bytes and its graphics device memory by " + std::to_string(device_grown) +
+                " bytes on " + model.device_label() + "; the weights are " +
+                std::to_string(model.weights_bytes()));
+    require(model.score(pcm.first(161920)) == first, "a full window after short ones scores the same");
 
     // Concurrent streams share the model; inferences are serialized.
     std::vector<std::thread> workers;

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <print>
@@ -179,6 +180,8 @@ struct AudioEventModel::Impl {
         ggml_cgraph* graph = nullptr;
         ggml_tensor* patches = nullptr;
         ggml_tensor* positions = nullptr;
+        ggml_tensor* key_bias = nullptr;
+        ggml_tensor* pooling = nullptr;
         ggml_tensor* logits = nullptr;
     };
 
@@ -194,6 +197,8 @@ struct AudioEventModel::Impl {
     // Patches along the frequency axis, and the most along the time axis.
     size_t freq_patches = 0;
     size_t max_time_patches = 0;
+    // Tokens of a full window, and of every graph.
+    size_t max_tokens = 0;
     size_t patch_elements = 0;
     size_t max_nodes = 0;
 
@@ -212,8 +217,9 @@ struct AudioEventModel::Impl {
     ggml_tensor* patch_b = nullptr;
     // Position embedding of every token of a full window, [token][dim],
     // tokens time-major. It is a graph input, not a weight on the device:
-    // a window of n tokens takes the first n rows, so no node of the graph
-    // slices a weight by a length that changes from window to window.
+    // a window of n tokens takes the first n rows and zeros after them, so
+    // no node of the graph slices a weight by a length that changes from
+    // window to window.
     std::vector<float> token_position;
     ggml_tensor* norm_w = nullptr;
     ggml_tensor* norm_b = nullptr;
@@ -250,18 +256,18 @@ struct AudioEventModel::Impl {
         }
     }
 
-    ggml_tensor* weight_1d(const char* name, size_t n) {
+    ggml_tensor* weight_1d(const std::string& name, size_t n) {
         ggml_tensor* tensor = ggml_new_tensor_1d(weights_ctx, GGML_TYPE_F32, static_cast<int64_t>(n));
-        ggml_set_name(tensor, name);
+        ggml_set_name(tensor, name.c_str());
         return tensor;
     }
 
     // A PyTorch [rows, cols] matrix: ggml counts the fastest dimension first.
-    ggml_tensor* weight_2d(const char* name, size_t rows, size_t cols) {
+    ggml_tensor* weight_2d(const std::string& name, size_t rows, size_t cols) {
         ggml_tensor* tensor = ggml_new_tensor_2d(weights_ctx, GGML_TYPE_F32,
                                                  static_cast<int64_t>(cols),
                                                  static_cast<int64_t>(rows));
-        ggml_set_name(tensor, name);
+        ggml_set_name(tensor, name.c_str());
         return tensor;
     }
 
@@ -317,23 +323,28 @@ struct AudioEventModel::Impl {
         head_w = weight_2d("head_w", classes, dim);
         head_b = weight_1d("head_b", classes);
         blocks.resize(config.depth);
-        for (Block& block : blocks) {
-            block.ln1_w = weight_1d("ln1_w", dim);
-            block.ln1_b = weight_1d("ln1_b", dim);
-            block.q_w = weight_2d("q_w", dim, dim);
-            block.q_b = weight_1d("q_b", dim);
-            block.k_w = weight_2d("k_w", dim, dim);
-            block.k_b = weight_1d("k_b", dim);
-            block.v_w = weight_2d("v_w", dim, dim);
-            block.v_b = weight_1d("v_b", dim);
-            block.proj_w = weight_2d("proj_w", dim, dim);
-            block.proj_b = weight_1d("proj_b", dim);
-            block.ln2_w = weight_1d("ln2_w", dim);
-            block.ln2_b = weight_1d("ln2_b", dim);
-            block.fc1_w = weight_2d("fc1_w", config.mlp_hidden, dim);
-            block.fc1_b = weight_1d("fc1_b", config.mlp_hidden);
-            block.fc2_w = weight_2d("fc2_w", dim, config.mlp_hidden);
-            block.fc2_b = weight_1d("fc2_b", dim);
+        // Every weight has a name of its own: ggml's OpenVINO backend keys the
+        // constants of a graph by tensor name, and blocks that all called a
+        // weight "q_w" ran with the first block's weights there.
+        for (size_t i = 0; i < blocks.size(); i++) {
+            Block& block = blocks[i];
+            const std::string prefix = "blk." + std::to_string(i) + ".";
+            block.ln1_w = weight_1d(prefix + "ln1_w", dim);
+            block.ln1_b = weight_1d(prefix + "ln1_b", dim);
+            block.q_w = weight_2d(prefix + "q_w", dim, dim);
+            block.q_b = weight_1d(prefix + "q_b", dim);
+            block.k_w = weight_2d(prefix + "k_w", dim, dim);
+            block.k_b = weight_1d(prefix + "k_b", dim);
+            block.v_w = weight_2d(prefix + "v_w", dim, dim);
+            block.v_b = weight_1d(prefix + "v_b", dim);
+            block.proj_w = weight_2d(prefix + "proj_w", dim, dim);
+            block.proj_b = weight_1d(prefix + "proj_b", dim);
+            block.ln2_w = weight_1d(prefix + "ln2_w", dim);
+            block.ln2_b = weight_1d(prefix + "ln2_b", dim);
+            block.fc1_w = weight_2d(prefix + "fc1_w", config.mlp_hidden, dim);
+            block.fc1_b = weight_1d(prefix + "fc1_b", config.mlp_hidden);
+            block.fc2_w = weight_2d(prefix + "fc2_w", dim, config.mlp_hidden);
+            block.fc2_b = weight_1d(prefix + "fc2_b", dim);
         }
 
         weights_buffer = ggml_backend_alloc_ctx_tensors(weights_ctx, main_backend);
@@ -438,10 +449,17 @@ struct AudioEventModel::Impl {
         return ggml_add(ctx, ggml_mul_mat(ctx, weight, x), bias);
     }
 
-    // The whole model for `tokens` patches, from flattened patches to the
-    // class logits. Tensors are [embedding, tokens]: ggml's first dimension
-    // is the one a matrix product and a normalization run along.
-    Graph build_graph(size_t tokens) {
+    // The whole model, from flattened patches to the class logits, for the
+    // token count of a full window. Every window runs this one graph: a
+    // shorter window fills the first tokens and leaves the rest as padding,
+    // which `key_bias` keeps every token from attending to and `pooling`
+    // leaves out of the mean. A real token then sees exactly what it would
+    // in a graph built for the shorter length, so the scores are those of
+    // the reference at that length, and a device compiles and holds one
+    // graph instead of one per length. Tensors are [embedding, tokens]:
+    // ggml's first dimension is the one a matrix product and a
+    // normalization run along.
+    Graph build_graph() {
         ggml_init_params params{};
         params.mem_size = graph_meta.size();
         params.mem_buffer = graph_meta.data();
@@ -457,7 +475,7 @@ struct AudioEventModel::Impl {
         const int64_t dim = static_cast<int64_t>(config.embed_dim);
         const int64_t heads = static_cast<int64_t>(config.num_heads);
         const int64_t head_dim = dim / heads;
-        const int64_t n = static_cast<int64_t>(tokens);
+        const int64_t n = static_cast<int64_t>(max_tokens);
         const float attention_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
         g.patches = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, static_cast<int64_t>(patch_elements), n);
@@ -467,6 +485,17 @@ struct AudioEventModel::Impl {
         g.positions = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, dim, n);
         ggml_set_name(g.positions, "positions");
         ggml_set_input(g.positions);
+
+        // Added to the attention scores, [key, query]: 0 where the key is a
+        // real token and -inf where it is padding, the same for every query.
+        g.key_bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n, n);
+        ggml_set_name(g.key_bias, "key_bias");
+        ggml_set_input(g.key_bias);
+
+        // 1 / (real tokens) for a real token and 0 for padding.
+        g.pooling = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+        ggml_set_name(g.pooling, "pooling");
+        ggml_set_input(g.pooling);
 
         ggml_tensor* x = ggml_add(ctx, linear(ctx, patch_w, patch_b, g.patches), g.positions);
 
@@ -479,11 +508,15 @@ struct AudioEventModel::Impl {
                     ctx, ggml_reshape_3d(ctx, linear(ctx, weight, bias, normed), head_dim, heads, n),
                     0, 2, 1, 3);
             };
+            // Keys and values go in as half floats, the form every ggml
+            // backend's attention takes: the CUDA kernels are written for
+            // it and the OpenVINO translation computes the node in f16
+            // whatever it is given, refusing a mix.
             ggml_tensor* q = per_head(block.q_w, block.q_b);
-            ggml_tensor* k = per_head(block.k_w, block.k_b);
-            ggml_tensor* v = per_head(block.v_w, block.v_b);
+            ggml_tensor* k = ggml_cast(ctx, per_head(block.k_w, block.k_b), GGML_TYPE_F16);
+            ggml_tensor* v = ggml_cast(ctx, per_head(block.v_w, block.v_b), GGML_TYPE_F16);
             ggml_tensor* attended =
-                ggml_flash_attn_ext(ctx, q, k, v, nullptr, attention_scale, 0.0f, 0.0f);
+                ggml_flash_attn_ext(ctx, q, k, v, g.key_bias, attention_scale, 0.0f, 0.0f);
             attended = ggml_reshape_2d(ctx, attended, dim, n);
             x = ggml_add(ctx, x, linear(ctx, block.proj_w, block.proj_b, attended));
 
@@ -493,8 +526,9 @@ struct AudioEventModel::Impl {
         }
         x = layer_norm(ctx, x, norm_w, norm_b, kEncoderNormEps);
 
-        // Mean over the tokens (pooling "mean"), then LayerNorm and Linear.
-        ggml_tensor* pooled = ggml_mean(ctx, ggml_cont(ctx, ggml_transpose(ctx, x)));
+        // Mean over the real tokens (pooling "mean"), then LayerNorm and
+        // Linear.
+        ggml_tensor* pooled = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, x)), g.pooling);
         pooled = ggml_reshape_1d(ctx, pooled, dim);
         pooled = layer_norm(ctx, pooled, head_ln_w, head_ln_b, kHeadNormEps);
         g.logits = linear(ctx, head_w, head_b, pooled);
@@ -517,7 +551,7 @@ struct AudioEventModel::Impl {
         if (sched == nullptr) {
             throw std::runtime_error("audio event model '" + id + "': ggml scheduler failed");
         }
-        Graph full = build_graph(freq_patches * max_time_patches);
+        Graph full = build_graph();
         const bool reserved = ggml_backend_sched_reserve(sched, full.graph);
         ggml_free(full.ctx);
         if (!reserved) {
@@ -583,8 +617,20 @@ struct AudioEventModel::Impl {
     // One inference. The caller holds `mutex`.
     std::vector<float> infer(std::span<const float> pcm, StagePlacement* seen) {
         size_t tokens = 0;
-        const std::vector<float> patches = patches_of(pcm, &tokens);
-        Graph g = build_graph(tokens);
+        std::vector<float> patches = patches_of(pcm, &tokens);
+        patches.resize(max_tokens * patch_elements, 0.0f);
+        std::vector<float> positions(max_tokens * config.embed_dim, 0.0f);
+        std::copy_n(token_position.begin(), tokens * config.embed_dim, positions.begin());
+        // One row of the key bias per query, all alike.
+        const ggml_fp16_t open = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t closed = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+        std::vector<ggml_fp16_t> key_bias(max_tokens * max_tokens, closed);
+        for (size_t query = 0; query < max_tokens; query++) {
+            std::fill_n(key_bias.begin() + static_cast<std::ptrdiff_t>(query * max_tokens), tokens, open);
+        }
+        std::vector<float> pooling(max_tokens, 0.0f);
+        std::fill_n(pooling.begin(), tokens, 1.0f / static_cast<float>(tokens));
+        Graph g = build_graph();
         std::vector<float> scores(config.labels.size());
         try {
             if (!ggml_backend_sched_alloc_graph(sched, g.graph)) {
@@ -592,8 +638,11 @@ struct AudioEventModel::Impl {
                                          "': could not allocate the graph on " + device.label);
             }
             ggml_backend_tensor_set(g.patches, patches.data(), 0, patches.size() * sizeof(float));
-            ggml_backend_tensor_set(g.positions, token_position.data(), 0,
-                                    tokens * config.embed_dim * sizeof(float));
+            ggml_backend_tensor_set(g.positions, positions.data(), 0,
+                                    positions.size() * sizeof(float));
+            ggml_backend_tensor_set(g.key_bias, key_bias.data(), 0,
+                                    key_bias.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(g.pooling, pooling.data(), 0, pooling.size() * sizeof(float));
             set_threads();
             if (ggml_backend_sched_graph_compute(sched, g.graph) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("audio event model '" + id + "': inference failed on " +
@@ -641,6 +690,7 @@ AudioEventModel::AudioEventModel(std::string id, const std::string& weights_path
     });
     m.freq_patches = m.config.n_mels / m.config.patch_size;
     m.max_time_patches = m.config.target_length / m.config.patch_size;
+    m.max_tokens = m.freq_patches * m.max_time_patches;
     m.patch_elements = m.config.patch_size * m.config.patch_size;
 
     const SafetensorsFile file(weights_path);
