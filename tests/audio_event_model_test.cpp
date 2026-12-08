@@ -220,6 +220,25 @@ constexpr ModelCase kBase{
                     {72, "Animal", 0.054862}},
 };
 
+// The same window scored twice gives the same scores: nothing carries over
+// from one window to the next. On ggml's CPU backend that is to the bit. A
+// GPU may order its sums differently from one run of a graph to the next
+// (the Arc B70 gives ced-base one of two answers that differ in the sixth
+// decimal), so there the scores may differ by 0.0001, a hundredth of what
+// separates them from the reference and far less than any state carried
+// between windows would move them.
+void require_same_scores(const std::vector<float>& expected, const std::vector<float>& got,
+                         const AudioModelDevice& device, const std::string& what) {
+    require(expected.size() == got.size(), what + ": as many scores");
+    const float allowed = device.device == nullptr ? 0.0f : 1e-4f;
+    float worst = 0.0f;
+    for (size_t i = 0; i < expected.size(); i++) {
+        worst = std::max(worst, std::fabs(expected[i] - got[i]));
+    }
+    require(worst <= allowed, what + ": scores differ by " + std::to_string(worst) + " on " +
+                                  device.label + ", allowed " + std::to_string(allowed));
+}
+
 // Resident memory of this process in bytes, 0 where /proc does not say.
 uint64_t resident_bytes() {
     std::ifstream statm("/proc/self/statm");
@@ -342,7 +361,7 @@ void verify_real_model(const std::string& models_dir, const std::vector<float>& 
     // Same input, same output: nothing carries over between windows.
     const std::vector<float> first = model.score(pcm.first(161920));
     const std::vector<float> again = model.score(pcm.first(161920));
-    require(first == again, "scoring is deterministic and stateless");
+    require_same_scores(first, again, device, "scoring is stateless: the same window twice");
 
     // A sliver shorter than one patch is padded with silence, not refused.
     const std::vector<float> sliver = model.score(pcm.first(300));
@@ -384,7 +403,8 @@ void verify_real_model(const std::string& models_dir, const std::vector<float>& 
                 " bytes and its graphics device memory by " + std::to_string(device_grown) +
                 " bytes on " + model.device_label() + "; the weights are " +
                 std::to_string(model.weights_bytes()));
-    require(model.score(pcm.first(161920)) == first, "a full window after short ones scores the same");
+    require_same_scores(first, model.score(pcm.first(161920)), device,
+                        "a full window after short ones");
 
     // Concurrent streams share the model; inferences are serialized.
     std::vector<std::thread> workers;
@@ -396,7 +416,7 @@ void verify_real_model(const std::string& models_dir, const std::vector<float>& 
         worker.join();
     }
     for (const std::vector<float>& result : results) {
-        require(result == first, "concurrent scoring gives the same answer");
+        require_same_scores(first, result, device, "concurrent scoring");
     }
 
     require(model.off_device_nodes() == 0,
