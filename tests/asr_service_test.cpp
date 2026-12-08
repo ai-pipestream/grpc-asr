@@ -570,6 +570,8 @@ void verify_document(const std::shared_ptr<grpc::Channel>& channel, const std::s
         require(base.source(0).has_track() && base.source(1).has_collector(),
                 "source order is track then collector");
         const docv1::TrackSource& track = base.source(0).track();
+        require(track.has_start_time() && track.has_end_time(),
+                "every transcribed segment is timed (both times present)");
         require(track.start_time() >= last_start, "track times monotonic");
         require(track.end_time() > track.start_time(),
                 "track range strictly positive (the upstream TrackSource validator)");
