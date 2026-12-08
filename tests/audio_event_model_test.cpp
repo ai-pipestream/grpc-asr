@@ -4,9 +4,13 @@
 // published ced-tiny (and, when present, ced-base) weights (torchaudio log-mel, the layers of the model
 // card, sigmoid), on whisper.cpp's jfk.wav cut into the windows the service
 // cuts: one full 10.12 s window and the 0.88 s that is left. They hold on
-// every backend to the tolerance below; the device a build runs is named by
-// GRPC_ASR_TEST_AUDIO_DEVICE (cpu by default, cuda, openvino), and the test
-// fails when a compute node runs anywhere else.
+// every backend to the tolerance below; the device is named by
+// GRPC_ASR_TEST_AUDIO_DEVICE: cpu (ggml's CPU backend, the default), cuda
+// (CUDA device 0) or openvino (the OpenVINO device
+// GRPC_ASR_TEST_OPENVINO_DEVICE names, CPU when unset, as openvino-full-test
+// reads it). The test fails when the device cannot be opened or when a
+// compute node runs anywhere else. CMake registers the cuda and openvino
+// runs as tests of their own in builds with those backends.
 //
 // Needs GRPC_ASR_TEST_AUDIO_MODELS_DIR (holding audio/ced-tiny, as
 // scripts/fetch-audio-models.sh writes it; audio/ced-base is checked too
@@ -122,11 +126,13 @@ AudioModelDevice test_device() {
                 .requirement = "GRPC_ASR_BACKEND=cuda"};
     }
     if (name == "openvino") {
-        ggml_backend_reg_t reg = ggml_backend_reg_by_name("OPENVINO");
-        require(reg != nullptr && ggml_backend_reg_dev_count(reg) > 0,
-                "this build has the ggml OpenVINO backend");
-        return {.device = ggml_backend_reg_dev_get(reg, 0),
-                .label = "OpenVINO",
+        // ggml's OpenVINO backend reads its device once, the first time ggml
+        // is used in the process, as the server's pool arranges at startup.
+        const char* chosen = env_or_null("GRPC_ASR_TEST_OPENVINO_DEVICE");
+        const std::string openvino_device = chosen != nullptr ? chosen : "CPU";
+        ::setenv("GGML_OPENVINO_DEVICE", openvino_device.c_str(), 1);
+        return {.device = asr::engine::find_openvino_ggml_device(openvino_device).device,
+                .label = "OpenVINO " + openvino_device,
                 .requirement = "GRPC_ASR_BACKEND=openvino"};
     }
     throw std::runtime_error("FAIL: GRPC_ASR_TEST_AUDIO_DEVICE is cpu, cuda or openvino, not " +

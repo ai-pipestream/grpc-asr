@@ -420,9 +420,12 @@ The log-mel front end (an FFT over the window) and the sigmoid over the 527
 outputs run on the CPU, as Whisper's mel front end does.
 `scripts/test/gpu-placement-cuda-test.sh` and
 `scripts/test/gpu-placement-test.sh` check all of this on a GPU host when
-`GRPC_ASR_AUDIO_EVENT_MODELS` is set, and
-`GRPC_ASR_TEST_AUDIO_DEVICE=cuda|openvino ctest -R audio-event-model-test`
-checks the scores on the device against a PyTorch reference.
+`GRPC_ASR_AUDIO_EVENT_MODELS` is set. The scores themselves are checked on
+the device against a PyTorch reference by `audio-event-model-cuda-test` (a
+CUDA build on a host with the driver; it fails when the card is gone) and
+`audio-event-model-openvino-test` (an OpenVINO build; the OpenVINO CPU
+device in image builds, `GRPC_ASR_TEST_OPENVINO_DEVICE=GPU` on a host with
+the card).
 
 ## Docker
 

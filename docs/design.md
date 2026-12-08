@@ -319,8 +319,10 @@ startup, not on the first RPC.
 
 Audio models: the log-mel front end is checked against torchaudio's values
 (`audio-features-test`), the CED graph against an independent PyTorch
-forward pass over the published weights, on whichever device
-`GRPC_ASR_TEST_AUDIO_DEVICE` names (`audio-event-model-test`), the
+forward pass over the published weights (`audio-event-model-test` on ggml's
+CPU backend, `audio-event-model-cuda-test` and
+`audio-event-model-openvino-test` on the device of a build with that
+backend), the
 safetensors reader against malformed files (`safetensors-test`), the
 windowing and the summary on a model authored by the test
 (`audio-event-tagger-test`), and the catalogue against the download

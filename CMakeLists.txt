@@ -294,10 +294,33 @@ if(BUILD_TESTING)
     "Per-test ctest timeout in seconds for the asr suite")
   set_tests_properties(${GRPC_ASR_TESTS} PROPERTIES
     TIMEOUT ${GRPC_ASR_TEST_TIMEOUT} LABELS asr)
+  set(GRPC_ASR_MODEL_TEST_ENVIRONMENT
+    "GRPC_ASR_TEST_AUDIO_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/models;GRPC_ASR_TEST_MODEL=${CMAKE_CURRENT_SOURCE_DIR}/models/ggml-tiny.en.bin;GRPC_ASR_TEST_MULTILINGUAL_MODEL=${CMAKE_CURRENT_SOURCE_DIR}/models/ggml-base.bin;GRPC_ASR_TEST_SAMPLE=${whisper_SOURCE_DIR}/samples/jfk.wav;GRPC_ASR_TEST_ES_SAMPLE=${CMAKE_CURRENT_SOURCE_DIR}/streaming/tests/fixtures/minds14-es-0.wav;GRPC_ASR_SERVER_BINARY=$<TARGET_FILE:grpc-asr-server>")
   set_tests_properties(transcriber-test video-demux-test asr-service-test
     placement-test openvino-q5-0-test openvino-full-test audio-event-model-test PROPERTIES
     SKIP_RETURN_CODE 77
-    ENVIRONMENT "GRPC_ASR_TEST_AUDIO_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/models;GRPC_ASR_TEST_MODEL=${CMAKE_CURRENT_SOURCE_DIR}/models/ggml-tiny.en.bin;GRPC_ASR_TEST_MULTILINGUAL_MODEL=${CMAKE_CURRENT_SOURCE_DIR}/models/ggml-base.bin;GRPC_ASR_TEST_SAMPLE=${whisper_SOURCE_DIR}/samples/jfk.wav;GRPC_ASR_TEST_ES_SAMPLE=${CMAKE_CURRENT_SOURCE_DIR}/streaming/tests/fixtures/minds14-es-0.wav;GRPC_ASR_SERVER_BINARY=$<TARGET_FILE:grpc-asr-server>")
+    ENVIRONMENT "${GRPC_ASR_MODEL_TEST_ENVIRONMENT}")
+  # The audio event model on the build's own device, from the same binary:
+  # the scores must match the reference there too, and every compute node
+  # must run on that device. In an OpenVINO build the device is the one
+  # GRPC_ASR_TEST_OPENVINO_DEVICE names (the OpenVINO CPU device when unset,
+  # which is what an image build has; GPU on a host with the card). In a
+  # CUDA build on a host with the driver it is CUDA device 0, and the test
+  # fails, not skips, when that device is gone.
+  if(GRPC_ASR_OPENVINO)
+    add_test(NAME audio-event-model-openvino-test COMMAND audio-event-model-test)
+    set_tests_properties(audio-event-model-openvino-test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT ${GRPC_ASR_TEST_TIMEOUT} LABELS asr
+      ENVIRONMENT "${GRPC_ASR_MODEL_TEST_ENVIRONMENT};GRPC_ASR_TEST_AUDIO_DEVICE=openvino")
+    list(APPEND GRPC_ASR_AUDIO_DEVICE_TESTS audio-event-model-openvino-test)
+  endif()
+  if(GRPC_ASR_CUDA)
+    add_test(NAME audio-event-model-cuda-test COMMAND audio-event-model-test)
+    set_tests_properties(audio-event-model-cuda-test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT ${GRPC_ASR_TEST_TIMEOUT} LABELS asr
+      ENVIRONMENT "${GRPC_ASR_MODEL_TEST_ENVIRONMENT};GRPC_ASR_TEST_AUDIO_DEVICE=cuda")
+    list(APPEND GRPC_ASR_AUDIO_DEVICE_TESTS audio-event-model-cuda-test)
+  endif()
   # The catalogue test reads the download script to compare its pins.
   set_tests_properties(audio-model-catalog-test PROPERTIES ENVIRONMENT
     "GRPC_ASR_FETCH_AUDIO_MODELS_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/scripts/fetch-audio-models.sh")
@@ -317,7 +340,7 @@ if(BUILD_TESTING)
   if(GRPC_ASR_CUDA AND NOT GRPC_ASR_CUDA_DRIVER)
     set_tests_properties(transcriber-test asr-service-test model-discovery-test remote-engine-test
       placement-test openvino-q5-0-test openvino-full-test
-      audio-event-model-test audio-event-tagger-test
+      audio-event-model-test audio-event-tagger-test ${GRPC_ASR_AUDIO_DEVICE_TESTS}
       PROPERTIES DISABLED TRUE)
     message(STATUS "grpc-asr: CUDA driver library (libcuda.so.1) not found; "
       "disabling transcriber-test, asr-service-test, model-discovery-test, remote-engine-test, "
@@ -331,7 +354,8 @@ if(BUILD_TESTING)
   if(GRPC_ASR_OPENVINO AND NOT GRPC_ASR_OPENVINO_RUNTIME)
     set_tests_properties(transcriber-test asr-service-test model-discovery-test
       placement-test openvino-q5-0-test openvino-full-test
-      audio-event-model-test audio-event-tagger-test PROPERTIES DISABLED TRUE)
+      audio-event-model-test audio-event-tagger-test ${GRPC_ASR_AUDIO_DEVICE_TESTS}
+      PROPERTIES DISABLED TRUE)
     message(STATUS "grpc-asr: OpenVINO runtime library (libopenvino.so) not found; "
       "disabling transcriber-test, asr-service-test, model-discovery-test, placement-test, "
       "openvino-q5-0-test, openvino-full-test, audio-event-model-test and "
