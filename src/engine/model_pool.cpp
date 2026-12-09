@@ -210,6 +210,7 @@ ModelPool::ModelPool(const Config& config) : backend_(config.backend), warmed_up
         if (openvino_full) {
             compute_device_label_ =
                 "OpenVINO " + openvino_device.id + " (" + openvino_device.full_name + ")";
+            compute_device_pci_ = openvino_device.pci;
         }
         std::println("grpc-asr openvino: mode {} (GRPC_ASR_OPENVINO_MODE), device {} ({})",
                      config.openvino_mode, openvino_device.id, openvino_device.full_name);

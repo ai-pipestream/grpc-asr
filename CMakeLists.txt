@@ -19,6 +19,7 @@ set(BUILD_SHARED_LIBS OFF)
 option(GRPC_ASR_WERROR "Treat warnings as errors for first-party targets" OFF)
 option(GRPC_ASR_CUDA "Build whisper.cpp with the CUDA (GGML) backend" OFF)
 option(GRPC_ASR_OPENVINO "Build whisper.cpp with ggml's OpenVINO backend and the OpenVINO encoder" OFF)
+option(GRPC_ASR_VULKAN "Build ggml's Vulkan backend beside OpenVINO, for the audio caption model on an Intel GPU" OFF)
 set(GRPC_ASR_SANITIZE "" CACHE STRING "Comma list for -fsanitize on first-party targets")
 
 # Warnings apply to first-party targets only; fetched dependencies use -I
@@ -73,6 +74,7 @@ set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 set(GGML_CUDA ${GRPC_ASR_CUDA} CACHE BOOL "" FORCE)
 set(WHISPER_OPENVINO ${GRPC_ASR_OPENVINO} CACHE BOOL "" FORCE)
 set(GGML_OPENVINO ${GRPC_ASR_OPENVINO} CACHE BOOL "" FORCE)
+set(GGML_VULKAN ${GRPC_ASR_VULKAN} CACHE BOOL "" FORCE)
 set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
@@ -379,6 +381,16 @@ if(BUILD_TESTING)
         SKIP_RETURN_CODE 77 TIMEOUT ${GRPC_ASR_TEST_TIMEOUT} LABELS asr
         ENVIRONMENT "${GRPC_ASR_MODEL_TEST_ENVIRONMENT};GRPC_ASR_TEST_AUDIO_DEVICE=openvino")
       list(APPEND GRPC_ASR_AUDIO_DEVICE_TESTS ${model_test}-openvino-test)
+    endif()
+    if(GRPC_ASR_VULKAN AND model_test STREQUAL "audio-caption-model")
+      # The caption model on the Vulkan device of the card OpenVINO runs
+      # on, which is where the server loads it under the openvino backend.
+      # Skips without a card (GRPC_ASR_TEST_OPENVINO_DEVICE unset).
+      add_test(NAME ${model_test}-vulkan-test COMMAND ${model_test}-test)
+      set_tests_properties(${model_test}-vulkan-test PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT ${GRPC_ASR_TEST_TIMEOUT} LABELS asr
+        ENVIRONMENT "${GRPC_ASR_MODEL_TEST_ENVIRONMENT};GRPC_ASR_TEST_AUDIO_DEVICE=vulkan")
+      list(APPEND GRPC_ASR_AUDIO_DEVICE_TESTS ${model_test}-vulkan-test)
     endif()
     if(GRPC_ASR_CUDA)
       add_test(NAME ${model_test}-cuda-test COMMAND ${model_test}-test)

@@ -42,7 +42,9 @@
 #      models downloaded into <models-dir>/audio/ with
 #      scripts/fetch-audio-models.sh, in the same two boots: each audio
 #      model must log that it loaded on
-#      "OpenVINO GPU (<the card's name>)" with every compute node on the
+#      "OpenVINO GPU (<the card's name>)" (a caption model: on
+#      "Vulkan<n> (<the card's name> at <its PCI address>)", the same card
+#      through Vulkan) with every compute node on the
 #      device, its off-device counter must read 0, and the two boots must
 #      agree.
 set -euo pipefail
@@ -88,6 +90,7 @@ base_env=(-e GRPC_ASR_BACKEND=openvino -e GRPC_ASR_OPENVINO_MODE=full
   base_env+=(-e "GRPC_ASR_AUDIO_CAPTION_MODELS=$GRPC_ASR_AUDIO_CAPTION_MODELS")
 audio_models="${GRPC_ASR_AUDIO_EVENT_MODELS:-},${GRPC_ASR_SPEAKER_EMBEDDING_MODELS:-},${GRPC_ASR_LANGUAGE_ID_MODELS:-},${GRPC_ASR_AUDIO_EMBEDDING_MODELS:-},${GRPC_ASR_AUDIO_CAPTION_MODELS:-}"
 audio_models=${audio_models//,/ }
+caption_models=",${GRPC_ASR_AUDIO_CAPTION_MODELS:-},"
 docker volume create "$cache" >/dev/null
 run_args=(--read-only --tmpfs /tmp -v "$models:/models:ro" -v "$cache:/var/cache/openvino")
 
@@ -190,10 +193,13 @@ boot_and_check() {
   : > "$work/audio-$pass.txt"
   if [ -n "${audio_models// /}" ]; then
     grep "^grpc-asr audio model " "$work/boot-$pass.log" || true
-    local model line
+    local model line where
     for model in $audio_models; do
-      line=$(grep "^grpc-asr audio model loaded: $model (.*) on OpenVINO GPU (" "$work/boot-$pass.log" || true)
-      [ -n "$line" ] || fail "boot $pass: audio model $model did not load on the OpenVINO GPU"
+      # A caption model is on the same card through Vulkan.
+      where='OpenVINO GPU ('
+      case "$caption_models" in *",$model,"*) where='Vulkan[0-9][0-9]* (.* at [0-9a-f:.]*)' ;; esac
+      line=$(grep "^grpc-asr audio model loaded: $model (.*) on $where" "$work/boot-$pass.log" || true)
+      [ -n "$line" ] || fail "boot $pass: audio model $model did not load on the card ($where)"
       echo "$line" | awk '
         {
           counts = $0; sub(/.*compute nodes on the device: /, "", counts); sub(/[;,].*/, "", counts)

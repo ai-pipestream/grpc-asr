@@ -11,6 +11,10 @@ struct OpenvinoDevice {
     std::string id;
     // The hardware's own name, e.g. "Intel(R) Arc(TM) ... Graphics (dGPU)".
     std::string full_name;
+    // Where the card sits on the PCI bus, "0000:03:00.0", as the kernel and
+    // Vulkan write it. Empty for a device that is not on the bus (CPU), or
+    // when the plugin does not say.
+    std::string pci;
 };
 
 // True when this binary links the OpenVINO runtime (-DGRPC_ASR_OPENVINO=ON).

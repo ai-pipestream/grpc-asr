@@ -38,6 +38,7 @@ ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates cmake curl g++ git gpg make nasm ninja-build pkg-config xz-utils zlib1g-dev ffmpeg libopencore-amrnb0 libssl-dev libcurl4-openssl-dev libopenh264-dev \
         ocl-icd-opencl-dev opencl-headers opencl-clhpp-headers \
+        libvulkan-dev glslc spirv-headers \
     && rm -rf /var/lib/apt/lists/*
 
 # OpenVINO 2026.4.1 runtime, headers, CMake package and its own TBB, from
@@ -79,9 +80,9 @@ COPY . .
 # whisper.cpp, OpenVINO, or the toolchain moves. ${TARGETARCH} keeps
 # concurrent multi-platform builds from sharing one /build (see
 # Dockerfile.cpu for the failure mode that causes).
-RUN --mount=type=cache,id=grpc-asr-ubuntu26-openvino2026.4.1-ggmlov1-cxx23-grpc1.83.0-whisper1.9.5-${TARGETARCH},target=/build \
+RUN --mount=type=cache,id=grpc-asr-ubuntu26-openvino2026.4.1-ggmlov1-vulkan1-cxx23-grpc1.83.0-whisper1.9.5-${TARGETARCH},target=/build \
     cmake -U 'GGML_*' -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
-        -DGRPC_ASR_QUALIFY_MODELS=${GRPC_ASR_TEST_REQUIRE_MODELS} -DGRPC_ASR_WERROR=ON -DGRPC_ASR_OPENVINO=ON -DGRPC_ASR_TEST_TIMEOUT=3000 \
+        -DGRPC_ASR_QUALIFY_MODELS=${GRPC_ASR_TEST_REQUIRE_MODELS} -DGRPC_ASR_WERROR=ON -DGRPC_ASR_OPENVINO=ON -DGRPC_ASR_VULKAN=ON -DGRPC_ASR_TEST_TIMEOUT=3000 \
     && cmake --build /build --target grpc-asr-server grpc-asr-tests --parallel \
     && PATH=/opt/ffmpeg/bin:$PATH GRPC_ASR_TEST_FIXTURE_FFMPEG=/usr/bin/ffmpeg \
         GRPC_ASR_TEST_REQUIRE_MODELS=${GRPC_ASR_TEST_REQUIRE_MODELS} \
@@ -111,9 +112,13 @@ FROM ubuntu:26.04
 # GPU plugin drives the card through them, and ggml's OpenVINO backend
 # links the loader. The OpenVINO libraries themselves come from the build
 # stage. libgomp1: whisper.cpp's ggml CPU backend uses OpenMP.
+# The Vulkan loader and Mesa's Vulkan drivers (the Intel one is ANV) are for
+# the audio caption model alone: ggml's OpenVINO backend does not run it, so
+# it reaches the same card through ggml's Vulkan backend.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates libgomp1 libcurl4t64 libssl3t64 \
         ocl-icd-libopencl1 intel-opencl-icd \
+        libvulkan1 mesa-vulkan-drivers \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /out/openvino/lib /opt/openvino/lib

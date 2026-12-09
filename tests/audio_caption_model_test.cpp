@@ -236,13 +236,27 @@ int main() {
     if (wav.empty()) {
         return missing_model_input("no fixture wav at $GRPC_ASR_TEST_SAMPLE");
     }
+    if (const char* device = env_or_null("GRPC_ASR_TEST_AUDIO_DEVICE");
+        device != nullptr && std::string(device) == "vulkan") {
+        // The card's Vulkan device exists where the card does. An image
+        // build has the OpenVINO CPU device only, which is no card; a host
+        // with the card names it (GRPC_ASR_TEST_OPENVINO_DEVICE=GPU) and
+        // then a missing Vulkan device is a failure, not a skip.
+        const char* card = env_or_null("GRPC_ASR_TEST_OPENVINO_DEVICE");
+        if (card == nullptr || std::string(card) == "CPU") {
+            std::println("SKIP: the caption model on Vulkan needs the card "
+                         "(GRPC_ASR_TEST_OPENVINO_DEVICE=GPU)");
+            return 77;
+        }
+    }
     try {
         if (const char* device = env_or_null("GRPC_ASR_TEST_AUDIO_DEVICE");
             device != nullptr && std::string(device) == "openvino") {
-            // The OpenVINO backend does not run a caption model's audio
-            // encoder. What this build promises there is a startup that
-            // says so, before anything is loaded; when the backend learns
-            // the graph, this case is replaced by the cases below.
+            // ggml's OpenVINO backend does not run a caption model's audio
+            // input. Handed that device, the model says so before anything
+            // is loaded; the server never hands it over (it loads a caption
+            // model on the card's Vulkan device, the "vulkan" case of this
+            // test).
             const std::string dir = asr::engine::audio_model_dir(models_dir, kId);
             const std::string refusal = thrown_by([&] {
                 AudioCaptionModel(kId, dir + "/" + kModelFile, dir + "/" + kProjectorFile,
@@ -250,9 +264,9 @@ int main() {
             });
             require(refusal.starts_with("GRPC_ASR_BACKEND=openvino: audio caption model "
                                         "'qwen3-asr-0.6b' cannot run on OpenVINO ") &&
-                        refusal.contains("does not run the audio encoder") &&
+                        refusal.contains("not the audio input of a caption model") &&
                         refusal.contains("nothing runs on the CPU instead") &&
-                        refusal.contains("GRPC_ASR_AUDIO_CAPTION_MODELS"),
+                        refusal.contains("through ggml's Vulkan backend"),
                     "a caption model on the OpenVINO backend is refused in words: " + refusal);
             std::println("audio-caption-model-test: ok (refused on the OpenVINO backend)");
             return 0;

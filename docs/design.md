@@ -454,15 +454,36 @@ later request counts into `grpc_asr_audio_model_off_device_nodes_total`.
 `AudioModelInfo.host_bytes` reports what llama.cpp still holds in host
 memory for the model.
 
-ggml's OpenVINO backend does not run the audio encoder's graph: it reads a
-view of an input as a text model's dynamic sequence dimension (the
-encoder's convolution front end fails with a dynamic dimension mismatch),
-and its translation of `REPEAT` for the position embeddings produces a tile
-of the wrong shape. So a caption model with `GRPC_ASR_BACKEND=openvino` is
-refused at startup, in words. Making it run there means either extending
-that backend's translation for these graphs or carrying a second ggml
-backend for Intel in the OpenVINO image (llama.cpp's own Intel paths are
-SYCL and Vulkan); neither is part of this change.
+ggml's OpenVINO backend does not run a caption model, and llama.cpp says as
+much (its OpenVINO notes: text-only models, multimodal input a work in
+progress). Three things were seen on the OpenVINO CPU device. The backend
+reads a view of an input as a text model's dynamic sequence dimension, so
+the encoder's convolution front end fails with a dynamic dimension
+mismatch. It does not slice a view of a weight, so the encoder's position
+embeddings arrive whole. And llama.cpp builds the token input, the
+embedding input and the mixed input into one graph and selects one per
+step, while the backend caches its translation by node count and end
+names: the audio step meets the model translated for the token step, whose
+embedding input has the four rows of the first prompt. Working around the
+first two in the encoder's graph is possible; the third is the backend's
+unfinished multimodal support, and a second translation for the embedding
+step would hold the text model's weights on the card twice.
+
+So under `GRPC_ASR_BACKEND=openvino` a caption model runs on the same card
+through ggml's Vulkan backend, the route llama.cpp supports for audio on an
+Intel GPU with Apache-compatible pieces (the Vulkan loader, Mesa's ANV
+driver; llama.cpp's SYCL backend needs Intel's oneAPI runtime). The
+OpenVINO image builds ggml with both backends. `AudioModels` asks the pool
+for the PCI address of the OpenVINO device (OpenVINO's `DEVICE_PCI_INFO`),
+finds the Vulkan device that reports the same address
+(`find_vulkan_ggml_device`), and loads the model there; order and names of
+devices play no part. The rule is unchanged: the warmup fails on any node
+off that Vulkan device, and no node may run on the CPU. Whisper finds its
+OpenVINO device as before, by counting the GPU-type devices of every
+backend up to it. A software Vulkan device is no test bed for this:
+llvmpipe limits a storage buffer to 128 MiB, so ggml keeps the token table
+and the output matrix of even the small model on the CPU there. The model
+test on Vulkan therefore runs where the card is and skips elsewhere.
 
 The catalogue pins two caption models. `qwen3-omni-captioner` is a
 third-party GGUF conversion of the publisher's weights (the publisher

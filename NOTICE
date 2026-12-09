@@ -66,6 +66,19 @@ and third-party notices from that archive are at
 runtime through whisper.cpp's OpenVINO encoder and ggml's OpenVINO backend
 (both part of whisper.cpp, MIT License).
 
+Vulkan in the OpenVINO image
+----------------------------
+
+The OpenVINO image is built with ggml's Vulkan backend (part of
+whisper.cpp's ggml, MIT License), which the audio caption model uses to
+reach an Intel GPU. The image contains Ubuntu's libvulkan1 (the Khronos
+Vulkan loader, Apache License 2.0) and mesa-vulkan-drivers (Mesa, MIT
+License and the other permissive licenses listed in the package's
+copyright file), unmodified. The shaders are compiled at build time with
+glslc (shaderc, Apache License 2.0) against the Khronos Vulkan and SPIR-V
+headers (Apache License 2.0 and MIT License); those tools are not in the
+image.
+
 Model weights
 -------------
 

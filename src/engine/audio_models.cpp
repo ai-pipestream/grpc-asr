@@ -249,6 +249,29 @@ AudioModels::AudioModels(const Config& config, const ModelPool& pool) {
         embedding_models_.push_back(std::move(loaded));
     }
 
+    // A caption model runs on the server's card like every model here, but
+    // not always through the server's backend: ggml's OpenVINO backend runs
+    // text models and not llama.cpp's audio input, so under openvino the
+    // model is loaded on the Vulkan device that is the same card, found by
+    // its PCI address. Under cuda and cpu it is the server's own device.
+    AudioModelDevice caption_device = device;
+    if (!config.audio_caption_models.empty() && pool.backend() == "openvino") {
+        const std::string requirement =
+            std::string(kCaptionSetting) + " under GRPC_ASR_BACKEND=openvino";
+        if (pool.compute_device_pci().empty()) {
+            throw std::invalid_argument(
+                requirement + ": a caption model runs on the OpenVINO device's card through "
+                              "ggml's Vulkan backend, and " +
+                device.label + " is not a card on the PCI bus; nothing runs on the CPU instead");
+        }
+        const VulkanGgmlDevice vulkan =
+            find_vulkan_ggml_device(pool.compute_device_pci(), requirement);
+        caption_device = {.device = vulkan.device,
+                          .label = vulkan.name + " (" + vulkan.description + " at " +
+                                   pool.compute_device_pci() + ")",
+                          .requirement = requirement};
+    }
+
     for (const std::string& id : config.audio_caption_models) {
         const AudioModelCatalogEntry& entry = known_model(
             id, AudioModelTask::kAudioCaption, kCaptionSetting, "an audio caption model");
@@ -257,7 +280,8 @@ AudioModels::AudioModels(const Config& config, const ModelPool& pool) {
         Loaded<AudioCaptionModel> loaded;
         loaded.catalog = &entry;
         loaded.model =
-            std::make_unique<AudioCaptionModel>(id, files.weights, files.head, device, threads);
+            std::make_unique<AudioCaptionModel>(id, files.weights, files.head, caption_device,
+                                                threads);
         const AudioCaptionModel& model = *loaded.model;
         std::println("grpc-asr audio model loaded: {} (audio captions{}) on {}; weights {:.1f} "
                      "MiB and working memory {:.1f} MiB on the device, {:.1f} MiB in host "

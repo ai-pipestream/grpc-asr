@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "engine/audio_graph_runtime.h"
+#include "engine/openvino_devices.h"
 #include "engine/placement.h"
 #include "fixture.h"
 
@@ -79,7 +80,27 @@ inline asr::engine::AudioModelDevice test_device() {
                 .label = "OpenVINO " + openvino_device,
                 .requirement = "GRPC_ASR_BACKEND=openvino"};
     }
-    throw std::runtime_error("FAIL: GRPC_ASR_TEST_AUDIO_DEVICE is cpu, cuda or openvino, not " +
+    if (name == "vulkan") {
+        // The Vulkan device of the card OpenVINO runs on, found the way the
+        // server finds it for a caption model: by the card's PCI address.
+        const char* chosen = env_or_null("GRPC_ASR_TEST_OPENVINO_DEVICE");
+        const std::string openvino_device = chosen != nullptr ? chosen : "CPU";
+        std::string pci;
+        for (const asr::engine::OpenvinoDevice& device : asr::engine::openvino_devices()) {
+            if (device.id == openvino_device) {
+                pci = device.pci;
+            }
+        }
+        const std::string requirement =
+            "GRPC_ASR_AUDIO_CAPTION_MODELS under GRPC_ASR_BACKEND=openvino";
+        const asr::engine::VulkanGgmlDevice vulkan =
+            asr::engine::find_vulkan_ggml_device(pci, requirement);
+        return {.device = vulkan.device,
+                .label = vulkan.name + " (" + vulkan.description + " at " + pci + ")",
+                .requirement = requirement};
+    }
+    throw std::runtime_error("FAIL: GRPC_ASR_TEST_AUDIO_DEVICE is cpu, cuda, openvino or "
+                             "vulkan, not " +
                              name);
 }
 

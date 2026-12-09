@@ -122,6 +122,26 @@ struct OpenvinoGgmlDevice {
 // backend, or when the backend came up on a different device.
 OpenvinoGgmlDevice find_openvino_ggml_device(const std::string& requested);
 
+// The ggml Vulkan device of one card.
+struct VulkanGgmlDevice {
+    ggml_backend_dev_t device = nullptr;
+    // ggml's own names for it: "Vulkan0" and the card's name.
+    std::string name;
+    std::string description;
+};
+
+// True when this build carries ggml's Vulkan backend (-DGRPC_ASR_VULKAN=ON).
+bool vulkan_built();
+
+// Finds the ggml Vulkan device that is the card at `pci` ("0000:03:00.0").
+// Under GRPC_ASR_BACKEND=openvino this is how a model ggml's OpenVINO
+// backend cannot run reaches the same card: by its place on the bus, never
+// by order or by name. `requirement` starts the error messages. Throws
+// std::invalid_argument when this build has no Vulkan backend, when `pci`
+// is empty, or when no Vulkan device is that card (no Vulkan driver for it
+// in the container, or the card hidden by GGML_VK_VISIBLE_DEVICES).
+VulkanGgmlDevice find_vulkan_ggml_device(const std::string& pci, const std::string& requirement);
+
 // The ggml device whisper.cpp runs on under GRPC_ASR_BACKEND=cuda.
 struct CudaGgmlDevice {
     ggml_backend_dev_t device = nullptr;
