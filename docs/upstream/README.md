@@ -14,6 +14,11 @@ for the embedding input of grpc-asr's one-input graph). It is described in
 `cmake/PatchGgmlOpenvino.cmake`, edit 4, and in `docs/design.md`. The ARGMAX
 part stands on its own and would be the piece to send.
 
+The build carries a fifth edit without a patch here as well (edit 5): stateful
+execution limited to graphs with a position input, a switch the application
+sets, and PAD at the rank of a stateful model. It only matters to a process
+that runs other graphs beside a text model on the backend.
+
 | Patch | Note | What it does |
 |---|---|---|
 | `ggml-openvino-q5_0.patch` | `ggml-openvino-q5_0.md` | Runs Q5_0 weights on the device |

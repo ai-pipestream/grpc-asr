@@ -497,6 +497,22 @@ backend's side is edit 4 of `cmake/PatchGgmlOpenvino.cmake`. The result is
 one compiled text model and one compiled audio encoder for the life of the
 process, each with its weights on the device once.
 
+The text model's attention cache is kept inside the compiled model, as
+OpenVINO state (the backend's stateful execution, edit 5 of
+`cmake/PatchGgmlOpenvino.cmake`). The backend's other way is to pass the
+cache into and out of every step as tensors cut to the positions in use,
+whose size therefore changes with every token. That ran on the Arc B70
+with every node on the card and was not usable: about 5 MiB of card memory
+per token that never came back, and 37 ms per token. The backend offers
+stateful execution through an environment variable that it reads once and
+applies to every graph in the process; Whisper, the audio models and the
+caption model's own audio encoder are translated for the stateless ranks,
+so the patch limits it to graphs with a position input, which only a text
+model has, and `AudioCaptionModel` asks for it with
+`asr_ggml_openvino_set_stateful` before it creates the context. A state
+starts empty whenever a step begins at position 0, which is the start of
+every window here.
+
 One more copy to the host was found on the way and removed on every
 backend: with the token chosen on the device, llama.cpp still copied the
 row of scores the choice was made from to host memory in every step.
