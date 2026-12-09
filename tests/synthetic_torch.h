@@ -14,10 +14,13 @@
 
 namespace synthetic_torch {
 
+// A tensor of 32-bit floats (`values`), or of 64-bit integers when
+// `integers` is not empty.
 struct Tensor {
     std::string name;
     std::vector<size_t> shape;
     std::vector<float> values;
+    std::vector<int64_t> integers = {};
 };
 
 inline void put16(std::string& out, uint16_t value) {
@@ -99,15 +102,17 @@ inline void pickle_int_tuple(std::string& out, const std::vector<size_t>& values
 }
 
 // One "name: tensor" pair of a state_dict pickle, the tensor over the
-// whole of the storage called `key` holding `elements` floats.
+// whole of the storage called `key` holding `elements` numbers of
+// `storage_type` ("FloatStorage", "LongStorage").
 inline void pickle_tensor(std::string& out, const std::string& name, const std::string& key,
-                          size_t elements, const std::vector<size_t>& shape) {
+                          size_t elements, const std::vector<size_t>& shape,
+                          const std::string& storage_type = "FloatStorage") {
     pickle_string(out, name);
     out += "ctorch._utils\n_rebuild_tensor_v2\n";
     out.push_back('(');
     out.push_back('(');
     pickle_string(out, "storage");
-    out += "ctorch\nFloatStorage\n";
+    out += "ctorch\n" + storage_type + "\n";
     pickle_string(out, key);
     pickle_string(out, "cpu");
     pickle_int(out, static_cast<uint32_t>(elements));
@@ -147,6 +152,15 @@ inline std::string checkpoint(const std::vector<Tensor>& tensors) {
     entries.emplace_back("archive/data.pkl", "");
     for (size_t i = 0; i < tensors.size(); i++) {
         const std::string key = std::to_string(1000 + i);
+        if (!tensors[i].integers.empty()) {
+            const std::vector<int64_t>& integers = tensors[i].integers;
+            pickle_tensor(pickle, tensors[i].name, key, integers.size(), tensors[i].shape,
+                          "LongStorage");
+            std::string bytes(integers.size() * sizeof(int64_t), '\0');
+            std::memcpy(bytes.data(), integers.data(), bytes.size());
+            entries.emplace_back("archive/data/" + key, std::move(bytes));
+            continue;
+        }
         pickle_tensor(pickle, tensors[i].name, key, tensors[i].values.size(), tensors[i].shape);
         entries.emplace_back("archive/data/" + key, float_bytes(tensors[i].values));
     }

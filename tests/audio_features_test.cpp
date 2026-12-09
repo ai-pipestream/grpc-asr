@@ -91,6 +91,73 @@ void verify_against_torchaudio() {
     require(std::abs(mean - -48.601128) <= 0.05, "mean is " + std::to_string(mean));
 }
 
+// The front end CLAP hears through: 48 kHz audio, a 1024-point transform
+// every 480 samples, 64 bands on Slaney's mel scale from 50 Hz to 14 kHz
+// with Slaney's area normalization, and decibels with no floor below the
+// peak. The values are transformers 5.27's ClapFeatureExtractor filterbank
+// and spectrogram (the ones its "repeatpad" mode uses) on one second of a
+// 440 Hz tone, a chirp from 1 to 10 kHz and a quiet 11.777 kHz tone.
+void verify_slaney_against_transformers() {
+    std::vector<float> signal(48000);
+    for (size_t i = 0; i < signal.size(); i++) {
+        const double t = static_cast<double>(i) / 48000.0;
+        const double two_pi = 2.0 * std::numbers::pi;
+        signal[i] = static_cast<float>(0.5 * std::sin(two_pi * 440.0 * t) +
+                                       0.25 * std::sin(two_pi * (1000.0 + 4500.0 * t) * t) +
+                                       0.01 * std::sin(two_pi * 11777.0 * t + 1.0));
+    }
+    const LogMelFrontend frontend(LogMelConfig{.sample_rate = 48000,
+                                               .n_fft = 1024,
+                                               .hop = 480,
+                                               .n_mels = 64,
+                                               .f_min = 50.0,
+                                               .f_max = 14000.0,
+                                               .top_db = std::nullopt,
+                                               .filters = asr::engine::MelFilters::kSlaney});
+    const LogMel mel = frontend.compute(signal);
+    require(mel.n_mels == 64 && mel.frames == 101,
+            "48000 samples at a hop of 480 give 64 by 101, got " + std::to_string(mel.n_mels) +
+                " by " + std::to_string(mel.frames));
+
+    struct Golden {
+        size_t mel;
+        size_t frame;
+        double value;
+    };
+    const Golden golden[] = {
+        {0, 0, 10.265796},    {0, 1, -32.786167},   {5, 10, 16.438786},  {17, 50, -49.956882},
+        {31, 100, -21.115257}, {63, 0, -38.348625},  {63, 100, -29.788706}, {20, 100, -8.422071},
+        {10, 60, -21.192255}, {62, 77, -60.940468},
+    };
+    for (const Golden& g : golden) {
+        const double got = mel.at(g.mel, g.frame);
+        const double tolerance = g.value < -45.0 ? 0.5 : 0.02;
+        require(std::abs(got - g.value) <= tolerance,
+                "Slaney mel(" + std::to_string(g.mel) + ", " + std::to_string(g.frame) + ") is " +
+                    std::to_string(got) + ", transformers says " + std::to_string(g.value));
+    }
+    // Bands that hold nothing are at the logarithm's floor, -100 dB, in the
+    // reference. Float32 arithmetic may leave a little of the transform's
+    // own noise there instead, far below anything the model reads.
+    for (const auto& [band, frame] : {std::pair<size_t, size_t>{40, 3}, {55, 40}}) {
+        const double got = mel.at(band, frame);
+        require(got >= -100.0 - 1e-3 && got < -75.0,
+                "an empty band is at the floor, got " + std::to_string(got));
+    }
+
+    double lowest = mel.data[0];
+    double highest = mel.data[0];
+    for (const float value : mel.data) {
+        lowest = std::min<double>(lowest, value);
+        highest = std::max<double>(highest, value);
+    }
+    require(std::abs(highest - 24.269415) <= 0.01, "Slaney peak is " + std::to_string(highest));
+    // No top_db: the floor is that of the logarithm, 10 * log10(1e-10),
+    // wherever the peak is.
+    require(lowest >= -100.0 - 1e-3 && lowest < highest - 120.0,
+            "nothing is floored relative to the peak, lowest " + std::to_string(lowest));
+}
+
 // The values are speechbrain.lobes.features.Fbank(n_mels=80) from
 // SpeechBrain 1.1.2 on the same signal.
 void verify_fbank_against_speechbrain() {
@@ -182,6 +249,7 @@ void verify_rejections() {
 int main() {
     try {
         verify_against_torchaudio();
+        verify_slaney_against_transformers();
         verify_fbank_against_speechbrain();
         verify_frame_counts();
         verify_rejections();

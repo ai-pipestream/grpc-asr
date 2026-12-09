@@ -16,6 +16,7 @@ constexpr std::string_view kFetchScript = "scripts/fetch-audio-models.sh";
 constexpr std::string_view kEventSetting = "GRPC_ASR_AUDIO_EVENT_MODELS";
 constexpr std::string_view kSpeakerSetting = "GRPC_ASR_SPEAKER_EMBEDDING_MODELS";
 constexpr std::string_view kLanguageSetting = "GRPC_ASR_LANGUAGE_ID_MODELS";
+constexpr std::string_view kEmbeddingSetting = "GRPC_ASR_AUDIO_EMBEDDING_MODELS";
 
 double mebibytes(uint64_t bytes) {
     return static_cast<double>(bytes) / (1024.0 * 1024.0);
@@ -130,6 +131,7 @@ asrv1::AudioModelInfo* describe_model(const AudioModelCatalogEntry& catalog, con
     info->set_weights_sha256(std::string(catalog.weights_sha256));
     info->set_window_ms(
         static_cast<uint32_t>(model.window_samples() * 1000ULL / model.sample_rate()));
+    info->set_sample_rate_hz(static_cast<uint32_t>(model.sample_rate()));
     return info;
 }
 
@@ -137,7 +139,7 @@ asrv1::AudioModelInfo* describe_model(const AudioModelCatalogEntry& catalog, con
 
 AudioModels::AudioModels(const Config& config, const ModelPool& pool) {
     if (config.audio_event_models.empty() && config.speaker_embedding_models.empty() &&
-        config.language_id_models.empty()) {
+        config.language_id_models.empty() && config.audio_embedding_models.empty()) {
         return;
     }
     AudioModelDevice device;
@@ -151,7 +153,8 @@ AudioModels::AudioModels(const Config& config, const ModelPool& pool) {
         const std::string_view setting = !config.audio_event_models.empty() ? kEventSetting
                                          : !config.speaker_embedding_models.empty()
                                              ? kSpeakerSetting
-                                             : kLanguageSetting;
+                                         : !config.language_id_models.empty() ? kLanguageSetting
+                                                                              : kEmbeddingSetting;
         throw std::invalid_argument(
             std::string(setting) +
             " needs GRPC_ASR_OPENVINO_MODE=full under GRPC_ASR_BACKEND=openvino: the encoder "
@@ -221,6 +224,26 @@ AudioModels::AudioModels(const Config& config, const ModelPool& pool) {
         print_licence(entry);
         language_models_.push_back(std::move(loaded));
     }
+
+    for (const std::string& id : config.audio_embedding_models) {
+        const AudioModelCatalogEntry& entry = known_model(
+            id, AudioModelTask::kAudioEmbedding, kEmbeddingSetting, "an audio embedding model");
+        const PinnedFiles files = pinned_files(entry, config.models_dir, kEmbeddingSetting);
+
+        Loaded<AudioEmbeddingModel> loaded;
+        loaded.catalog = &entry;
+        loaded.model = std::make_unique<AudioEmbeddingModel>(id, files.weights, device, threads);
+        const AudioEmbeddingModel& model = *loaded.model;
+        std::println("grpc-asr audio model loaded: {} (audio embeddings, {} values, hears {} Hz) "
+                     "on {}; weights {:.1f} MiB and working memory {:.1f} MiB on the device; "
+                     "compute nodes on the device: {}/{}; warmup {}ms",
+                     id, model.dimensions(), model.sample_rate(), model.device_label(),
+                     mebibytes(model.weights_bytes()), mebibytes(model.compute_bytes()),
+                     model.warmup_placement().on_device, model.warmup_placement().compute_nodes,
+                     model.warmup_ms());
+        print_licence(entry);
+        embedding_models_.push_back(std::move(loaded));
+    }
 }
 
 AudioModels::~AudioModels() = default;
@@ -249,6 +272,14 @@ std::string AudioModels::language_model_ids() const {
     return loaded_ids(language_models_);
 }
 
+AudioEmbeddingModel* AudioModels::embedding_model(std::string_view id) const {
+    return find_loaded(embedding_models_, id);
+}
+
+std::string AudioModels::embedding_model_ids() const {
+    return loaded_ids(embedding_models_);
+}
+
 void AudioModels::describe(asrv1::GetServiceInfoResponse* response) const {
     for (const auto& loaded : event_models_) {
         describe_model(*loaded.catalog, *loaded.model, asrv1::AUDIO_MODEL_TASK_EVENT_TAGS, response)
@@ -263,6 +294,11 @@ void AudioModels::describe(asrv1::GetServiceInfoResponse* response) const {
         describe_model(*loaded.catalog, *loaded.model, asrv1::AUDIO_MODEL_TASK_LANGUAGE_ID,
                        response)
             ->set_class_count(static_cast<uint32_t>(loaded.model->labels().size()));
+    }
+    for (const auto& loaded : embedding_models_) {
+        describe_model(*loaded.catalog, *loaded.model, asrv1::AUDIO_MODEL_TASK_AUDIO_EMBEDDING,
+                       response)
+            ->set_embedding_dimensions(static_cast<uint32_t>(loaded.model->dimensions()));
     }
 }
 

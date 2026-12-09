@@ -139,6 +139,11 @@ void AsrDocumentFold::consume(const asrv1::TranscribeResponse& event) {
             // transcript was decoded in; a second model's opinion is not
             // written over it.
             return;
+        case asrv1::TranscribeResponse::kAudioEmbedding:
+            // Audio embeddings stay on the typed stream like the speaker
+            // embeddings (AudioEmbeddingWindow): a vector of floats has no
+            // typed slot in the vendored Document schema.
+            return;
         case asrv1::TranscribeResponse::kPartialSegment:
         case asrv1::TranscribeResponse::kDocument:
         case asrv1::TranscribeResponse::EVENT_NOT_SET:

@@ -37,7 +37,16 @@ namespace {
 // Apache-2.0 (model card of speechbrain/lang-id-voxlingua107-ecapa), trained
 // on VoxLingua107. The encoder and the classifier are two checkpoints; the
 // config file is the publisher's list of the languages.
-constexpr std::array<AudioModelCatalogEntry, 6> kCatalog{{
+//
+// CLAP (Wu et al., "Large-scale Contrastive Language-Audio Pretraining with
+// Feature Fusion and Keyword-to-Caption Augmentation", arXiv 2211.06687) as
+// published by LAION: the HTSAT audio tower (a Swin transformer over a
+// 64-band mel spectrogram of 48 kHz audio) and its projection to the 512
+// values the audio shares with the model's text tower. Weights Apache-2.0
+// (model card of laion/clap-htsat-unfused), trained on LAION-Audio-630K.
+// The file is a PyTorch checkpoint, read as data only; it also holds the
+// text tower, which this build does not load.
+constexpr std::array<AudioModelCatalogEntry, 7> kCatalog{{
     {
         .id = "ced-tiny",
         .task = AudioModelTask::kEventTags,
@@ -127,6 +136,21 @@ constexpr std::array<AudioModelCatalogEntry, 6> kCatalog{{
         .license = "Apache-2.0",
         .non_commercial = false,
         .training_data = "VoxLingua107",
+    },
+    {
+        .id = "clap-htsat-unfused",
+        .task = AudioModelTask::kAudioEmbedding,
+        .repository = "laion/clap-htsat-unfused",
+        .revision = "8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a",
+        .weights_file = "pytorch_model.bin",
+        .weights_sha256 = "1cd3c601bc4afe0fa87be3de4c13dd2cfadd249fac1e29acf74a9b296c3219bb",
+        .config_file = "",
+        .config_sha256 = "",
+        .head_file = "",
+        .head_sha256 = "",
+        .license = "Apache-2.0",
+        .non_commercial = false,
+        .training_data = "LAION-Audio-630K",
     },
 }};
 

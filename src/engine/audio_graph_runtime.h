@@ -60,6 +60,8 @@ class AudioGraphRuntime {
     ggml_tensor* weight_1d(const std::string& name, size_t n);
     // A PyTorch [rows, cols] matrix: ggml counts the fastest dimension first.
     ggml_tensor* weight_2d(const std::string& name, size_t rows, size_t cols);
+    // A constant of four dimensions in ggml's own order, fastest first.
+    ggml_tensor* weight_4d(const std::string& name, size_t n0, size_t n1, size_t n2, size_t n3);
     // Throws std::runtime_error when the device has no room.
     void allocate_weights();
     void upload(ggml_tensor* tensor, std::span<const float> values) const;

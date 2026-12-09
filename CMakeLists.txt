@@ -200,6 +200,7 @@ add_library(asr_core STATIC
   src/metrics.cpp
   src/media/sniff.cpp
   src/media/audio_decoder.cpp
+  src/media/audio_at_rate.cpp
   src/media/video_demux.cpp
   src/engine/model_pool.cpp
   src/engine/safetensors.cpp
@@ -211,9 +212,11 @@ add_library(asr_core STATIC
   src/engine/ecapa_network.cpp
   src/engine/speaker_embedding_model.cpp
   src/engine/language_id_model.cpp
+  src/engine/audio_embedding_model.cpp
   src/engine/audio_event_tagger.cpp
   src/engine/speaker_embedder.cpp
   src/engine/language_id_tagger.cpp
+  src/engine/audio_embedder.cpp
   src/engine/audio_models.cpp
   src/engine/openvino_devices.cpp
   src/engine/placement.cpp
@@ -268,6 +271,9 @@ if(BUILD_TESTING)
     speaker-embedder-test
     language-id-model-test
     language-id-tagger-test
+    audio-embedding-model-test
+    audio-embedder-test
+    audio-at-rate-test
     audio-model-catalog-test
     document-fold-test
     model-discovery-test
@@ -310,7 +316,8 @@ if(BUILD_TESTING)
     "GRPC_ASR_TEST_AUDIO_MODELS_DIR=${CMAKE_CURRENT_SOURCE_DIR}/models;GRPC_ASR_TEST_MODEL=${CMAKE_CURRENT_SOURCE_DIR}/models/ggml-tiny.en.bin;GRPC_ASR_TEST_MULTILINGUAL_MODEL=${CMAKE_CURRENT_SOURCE_DIR}/models/ggml-base.bin;GRPC_ASR_TEST_SAMPLE=${whisper_SOURCE_DIR}/samples/jfk.wav;GRPC_ASR_TEST_ES_SAMPLE=${CMAKE_CURRENT_SOURCE_DIR}/streaming/tests/fixtures/minds14-es-0.wav;GRPC_ASR_SERVER_BINARY=$<TARGET_FILE:grpc-asr-server>")
   set_tests_properties(transcriber-test video-demux-test asr-service-test
     placement-test openvino-q5-0-test openvino-full-test audio-event-model-test
-    torch-checkpoint-test speaker-embedding-model-test language-id-model-test PROPERTIES
+    torch-checkpoint-test speaker-embedding-model-test language-id-model-test
+    audio-embedding-model-test audio-at-rate-test PROPERTIES
     SKIP_RETURN_CODE 77
     ENVIRONMENT "${GRPC_ASR_MODEL_TEST_ENVIRONMENT}")
   # Each audio model on the build's own device, from the same binary: its
@@ -320,7 +327,8 @@ if(BUILD_TESTING)
   # which is what an image build has; GPU on a host with the card). In a
   # CUDA build on a host with the driver it is CUDA device 0, and the test
   # fails, not skips, when that device is gone.
-  foreach(model_test IN ITEMS audio-event-model speaker-embedding-model language-id-model)
+  foreach(model_test IN ITEMS audio-event-model speaker-embedding-model language-id-model
+      audio-embedding-model)
     if(GRPC_ASR_OPENVINO)
       add_test(NAME ${model_test}-openvino-test COMMAND ${model_test}-test)
       set_tests_properties(${model_test}-openvino-test PROPERTIES
@@ -356,7 +364,8 @@ if(BUILD_TESTING)
   set(GRPC_ASR_AUDIO_MODEL_TESTS
     audio-event-model-test audio-event-tagger-test
     speaker-embedding-model-test speaker-embedder-test
-    language-id-model-test language-id-tagger-test)
+    language-id-model-test language-id-tagger-test
+    audio-embedding-model-test audio-embedder-test)
   if(GRPC_ASR_CUDA AND NOT GRPC_ASR_CUDA_DRIVER)
     set_tests_properties(transcriber-test asr-service-test model-discovery-test remote-engine-test
       placement-test openvino-q5-0-test openvino-full-test

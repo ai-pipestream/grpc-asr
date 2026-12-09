@@ -22,7 +22,8 @@ class DecodeError : public std::runtime_error {
 };
 
 // In-process decoder for the audio container families (wav/mp3/flac)
-// producing f32 PCM at the model rate. Pulls encoded bytes from a
+// producing f32 PCM at the model rate, or at another rate for a model that
+// does not hear at Whisper's (media/audio_at_rate.h). Pulls encoded bytes from a
 // ByteStream through blocking reads, so decoding (and therefore
 // transcription) starts while the media is still uploading. Nothing
 // touches the filesystem.
@@ -30,7 +31,7 @@ class AudioDecoder {
   public:
     // Container facts for the MediaInfo event.
     struct Info {
-        // Total duration at the model rate. 0 when unknown — a container
+        // Total duration at the output rate. 0 when unknown — a container
         // that only reveals its length by scanning the whole stream
         // reports 0 while the upload is still in flight rather than
         // stalling the live path to find out.
@@ -50,9 +51,10 @@ class AudioDecoder {
     // `header_declares_duration` marks containers whose duration is declared in
     // the header (wav, flac), so it is safe to query before the upload completes.
     // When `preserve_channels` is true, output frames stay interleaved across
-    // all source channels instead of mixing down to mono.
+    // all source channels instead of mixing down to mono. `sample_rate` is
+    // the rate of the PCM read() and read_frames() return.
     AudioDecoder(ByteStream& stream, bool header_declares_duration,
-                 bool preserve_channels = false);
+                 bool preserve_channels = false, uint32_t sample_rate = kModelSampleRate);
     ~AudioDecoder();
 
     AudioDecoder(const AudioDecoder&) = delete;
@@ -60,12 +62,12 @@ class AudioDecoder {
 
     const Info& info() const { return info_; }
 
-    // Decodes up to `max_samples` mono samples at the model rate into `out`,
+    // Decodes up to `max_samples` mono samples at the output rate into `out`,
     // scrubbed to finite values in [-1, 1] (media/pcm_scrub.h), blocking while
     // the upload is behind. Returns 0 at end of stream (or aborted upload).
     size_t read(float* out, size_t max_samples);
 
-    // Decodes up to `max_frames` PCM frames at the model rate into
+    // Decodes up to `max_frames` PCM frames at the output rate into
     // `interleaved_out` (`max_frames * output_channels` floats), scrubbed to
     // finite values in [-1, 1]. Returns the number of frames written.
     size_t read_frames(float* interleaved_out, size_t max_frames);

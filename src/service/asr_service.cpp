@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -17,11 +18,13 @@
 #include "document/document_fold.h"
 #include "engine/audio_event_tagger.h"
 #include "engine/docling_asr_options.h"
+#include "engine/audio_embedder.h"
 #include "engine/language_id_tagger.h"
 #include "engine/remote_engine.h"
 #include "engine/remote_options.h"
 #include "engine/speaker_embedder.h"
 #include "engine/transcriber.h"
+#include "media/audio_at_rate.h"
 #include "media/audio_decoder.h"
 #include "media/byte_stream.h"
 #include "media/sniff.h"
@@ -229,6 +232,9 @@ struct PreparedCall {
     // The same for TranscribeOptions.language_id.
     engine::LanguageIdModel* language_model = nullptr;
     engine::LanguageIdSettings language_settings;
+    // The same for TranscribeOptions.audio_embeddings.
+    engine::AudioEmbeddingModel* embedding_model = nullptr;
+    engine::AudioEmbeddingSettings embedding_settings;
 };
 
 // Sound event tagging for one stream: taps the PCM each transcription pulls,
@@ -425,30 +431,160 @@ class LanguageIdRun {
     std::vector<std::unique_ptr<engine::LanguageIdTagger>> taggers_;
 };
 
+// General audio embeddings for one stream. The model does not hear the
+// transcript's 16 kHz audio but a second decode of the media at its own
+// rate (media/audio_at_rate.h), which this run pulls in step with the
+// transcription: each time the transcription has read some audio, the same
+// stretch of the wider decode is read and embedded, on the same thread. So
+// the windows leave on the stream between the segments like the other
+// models', nothing is buffered beyond the embedder's two windows, and a slow
+// reader holds both decodes back together. One embedder per channel.
+class AudioEmbeddingRun {
+  public:
+    AudioEmbeddingRun(const PreparedCall& call, LockedWriter& writer)
+        : model_(call.embedding_model), settings_(call.embedding_settings), writer_(writer) {}
+
+    // The sample rate to open the second decode at; unset when the request
+    // asked for no audio embeddings and there is nothing to open.
+    std::optional<uint32_t> sample_rate() const {
+        if (model_ == nullptr) {
+            return std::nullopt;
+        }
+        return static_cast<uint32_t>(model_->sample_rate());
+    }
+
+    // `read` itself when embedding is off; otherwise a reader that hands on
+    // exactly what `read` returns and embeds the same stretch of `wide`,
+    // which must outlive the reader.
+    engine::Transcriber::PcmRead tap(engine::Transcriber::PcmRead read,
+                                     std::optional<uint32_t> channel, media::AudioAtRate* wide) {
+        if (model_ == nullptr) {
+            return read;
+        }
+        if (wide == nullptr) {
+            throw std::logic_error("audio embeddings were requested and no decode at the "
+                                   "model's sample rate was opened");
+        }
+        auto follower = std::make_shared<Follower>();
+        follower->wide = wide;
+        // What the transcription has read so far is certainly decodable;
+        // the wider decode stays a tenth of a second behind that, so that
+        // its resampler's look-ahead never waits on bytes the transcript's
+        // decode did not need yet. The end of the audio closes the gap.
+        follower->lag = wide->sample_rate() / 10;
+        follower->buffer.resize(wide->sample_rate());
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            embedders_.push_back(std::make_unique<engine::AudioEmbedder>(
+                *model_, settings_, channel, [this](const asrv1::AudioEmbeddingWindow& window) {
+                    asrv1::TranscribeResponse response;
+                    *response.mutable_audio_embedding() = window;
+                    return writer_.write(response);
+                }));
+            follower->embedder = embedders_.back().get();
+        }
+        return [read = std::move(read), follower](float* out, size_t max_samples) {
+            const size_t got = read(out, max_samples);
+            follower->heard += got;
+            follower->follow(/*to_the_end=*/got == 0);
+            return got;
+        };
+    }
+
+    // Every channel's audio has ended: embeds the end of each channel that
+    // its full windows left uncovered and writes the totals to the trailer.
+    // Returns false when the client went away meanwhile.
+    bool finish(asrv1::TranscriptComplete* complete) {
+        if (model_ == nullptr) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        engine::AudioEmbeddingTotals totals;
+        for (const std::unique_ptr<engine::AudioEmbedder>& embedder : embedders_) {
+            embedder->finish();
+            if (embedder->stopped()) {
+                return false;
+            }
+            totals.merge(embedder->totals());
+        }
+        totals.fill(*model_, settings_, complete->mutable_audio_embedding_summary());
+        return true;
+    }
+
+  private:
+    // One channel's wider decode, read as far as its transcription got.
+    struct Follower {
+        media::AudioAtRate* wide = nullptr;
+        engine::AudioEmbedder* embedder = nullptr;
+        // Samples the transcription read at the model rate, and samples
+        // read from `wide` at its own.
+        uint64_t heard = 0;
+        uint64_t fed = 0;
+        uint64_t lag = 0;
+        std::vector<float> buffer;
+
+        void follow(bool to_the_end) {
+            const uint64_t level =
+                heard * wide->sample_rate() / media::kModelSampleRate;
+            const uint64_t target =
+                to_the_end ? std::numeric_limits<uint64_t>::max() : level - std::min(level, lag);
+            while (fed < target && !wide->ended() && !embedder->stopped()) {
+                const size_t want =
+                    static_cast<size_t>(std::min<uint64_t>(buffer.size(), target - fed));
+                const size_t got = wide->read(buffer.data(), want);
+                if (got == 0) {
+                    break;
+                }
+                embedder->feed({buffer.data(), got});
+                fed += got;
+            }
+        }
+    };
+
+    engine::AudioEmbeddingModel* model_;
+    engine::AudioEmbeddingSettings settings_;
+    LockedWriter& writer_;
+    std::mutex mutex_;
+    std::vector<std::unique_ptr<engine::AudioEmbedder>> embedders_;
+};
+
 // Everything that listens to a stream's decoded audio beside the
-// transcription: the audio is decoded once and each model hears the same
-// samples the transcript is made from.
+// transcription. The audio is decoded once for the transcript, and the
+// models that hear at its rate hear the same samples the transcript is made
+// from; a model that hears at another rate follows a second decode at that
+// rate (AudioEmbeddingRun).
 class AudioTaps {
   public:
     AudioTaps(const PreparedCall& call, LockedWriter& writer)
-        : events_(call, writer), speakers_(call, writer), languages_(call, writer) {}
+        : events_(call, writer),
+          speakers_(call, writer),
+          languages_(call, writer),
+          embeddings_(call, writer) {}
 
+    // The rate of the second decode `tap` needs; unset when it needs none.
+    std::optional<uint32_t> wide_sample_rate() const { return embeddings_.sample_rate(); }
+
+    // `wide` is the channel's decode at wide_sample_rate(), nullptr when
+    // that is unset. It must outlive the returned reader.
     engine::Transcriber::PcmRead tap(engine::Transcriber::PcmRead read,
-                                     std::optional<uint32_t> channel) {
-        return languages_.tap(speakers_.tap(events_.tap(std::move(read), channel), channel),
-                              channel);
+                                     std::optional<uint32_t> channel,
+                                     media::AudioAtRate* wide) {
+        return embeddings_.tap(
+            languages_.tap(speakers_.tap(events_.tap(std::move(read), channel), channel), channel),
+            channel, wide);
     }
 
     // The audio has ended; false when the client went away meanwhile.
     bool finish(asrv1::TranscriptComplete* complete) {
         return events_.finish(complete) && speakers_.finish(complete) &&
-               languages_.finish(complete);
+               languages_.finish(complete) && embeddings_.finish(complete);
     }
 
   private:
     AudioEventRun events_;
     SpeakerEmbeddingRun speakers_;
     LanguageIdRun languages_;
+    AudioEmbeddingRun embeddings_;
 };
 
 grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
@@ -490,6 +626,10 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
     };
     auto gone = [&] { return upload.is_aborted() || stop.stop_requested(); };
     AudioTaps audio_taps(call, writer);
+    // Set when the request asks for a model that hears at another rate
+    // than the transcript's: each decode path below then opens the media a
+    // second time at that rate.
+    const std::optional<uint32_t> wide_rate = audio_taps.wide_sample_rate();
     const grpc::Status cancelled{grpc::StatusCode::CANCELLED,
                                  "the stream went away mid-transcription"};
 
@@ -627,6 +767,10 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                     return cancelled;
                 }
 
+                std::optional<media::AudioAtRate> wide;
+                if (wide_rate.has_value()) {
+                    wide.emplace(upload, header_declares, *wide_rate, std::nullopt);
+                }
                 engine::ModelPool::Lease lease = acquire_state(stop);
                 result = engine::Transcriber::run(
                     lease.context(), lease.state(), base_engine_options,
@@ -634,7 +778,7 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                         [&](float* out, size_t max_samples) {
                             return decoder.read(out, max_samples);
                         },
-                        std::nullopt),
+                        std::nullopt, wide.has_value() ? &*wide : nullptr),
                     segment_sink, stop,
                     [&](std::chrono::milliseconds timeout) {
                         return decoder.wait_for_input(timeout);
@@ -699,6 +843,10 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                                 engine::ModelPool::Lease lease = acquire_state(token);
                                 media::AudioDecoder ch_decoder(upload, header_declares,
                                                                /*preserve_channels=*/true);
+                                std::optional<media::AudioAtRate> wide;
+                                if (wide_rate.has_value()) {
+                                    wide.emplace(upload, header_declares, *wide_rate, ch);
+                                }
                                 engine::EngineOptions ch_opts = base_engine_options;
                                 ch_opts.channel = ch;
                                 std::vector<float> interleaved;
@@ -714,7 +862,7 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                                             }
                                             return frames;
                                         },
-                                        ch),
+                                        ch, wide.has_value() ? &*wide : nullptr),
                                     segment_sink, token,
                                     [&](std::chrono::milliseconds timeout) {
                                         return ch_decoder.wait_for_input(timeout);
@@ -740,6 +888,8 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
         } else {
             const auto inactivity =
                 std::chrono::milliseconds(config_.tool_inactivity_seconds * 1000);
+            const media::AudioAtRate::Tools wide_tools{
+                .ffmpeg = config_.ffmpeg, .ffprobe = config_.ffprobe, .inactivity = inactivity};
             media::StreamLayout layout = media::StreamLayout::kSeekableMemfd;
             std::string layout_prefix = prefix;
             if (!used_extension_fallback) {
@@ -793,6 +943,12 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                 std::optional<engine::ModelPool::Lease> lease(acquire_state(stop));
                 media::VideoDemux demux(config_.ffmpeg, config_.ffprobe, inactivity);
                 demux.open_audio_from_pipe(upload, stop);
+                // A second child fed from the same upload: the bytes stay
+                // in the ByteStream for every reader.
+                std::optional<media::AudioAtRate> wide;
+                if (wide_rate.has_value()) {
+                    wide.emplace(upload, wide_tools, *wide_rate, stop);
+                }
                 try {
                     result = engine::Transcriber::run(
                         lease->context(), lease->state(), base_engine_options,
@@ -800,7 +956,7 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                             [&](float* out, size_t max_samples) {
                                 return demux.read_audio(out, max_samples);
                             },
-                            std::nullopt),
+                            std::nullopt, wide.has_value() ? &*wide : nullptr),
                         segment_sink, stop,
                         [&](std::chrono::milliseconds timeout) {
                             return demux.wait_for_audio(timeout, stop);
@@ -917,13 +1073,17 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                         });
 
                     demux.open_audio(stop);
+                    std::optional<media::AudioAtRate> wide;
+                    if (wide_rate.has_value()) {
+                        wide.emplace(upload.memfd(), wide_tools, *wide_rate, std::nullopt, stop);
+                    }
                     result = engine::Transcriber::run(
                         lease->context(), lease->state(), base_engine_options,
                         audio_taps.tap(
                             [&](float* out, size_t max_samples) {
                                 return demux.read_audio(out, max_samples);
                             },
-                            std::nullopt),
+                            std::nullopt, wide.has_value() ? &*wide : nullptr),
                         segment_sink, stop);
                     lease.reset();
                     if (result.aborted) {
@@ -958,6 +1118,11 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                                     media::VideoDemux ch_demux(upload.memfd(), config_.ffmpeg,
                                                                config_.ffprobe, inactivity);
                                     ch_demux.open_audio(token, ch);
+                                    std::optional<media::AudioAtRate> wide;
+                                    if (wide_rate.has_value()) {
+                                        wide.emplace(upload.memfd(), wide_tools, *wide_rate, ch,
+                                                     token);
+                                    }
                                     engine::EngineOptions ch_opts = base_engine_options;
                                     ch_opts.channel = ch;
                                     ch_results[ch] = engine::Transcriber::run(
@@ -966,7 +1131,7 @@ grpc::Status process_stream(const Config& config_, engine::ModelPool& pool_,
                                             [&](float* out, size_t max_samples) {
                                                 return ch_demux.read_audio(out, max_samples);
                                             },
-                                            ch),
+                                            ch, wide.has_value() ? &*wide : nullptr),
                                         segment_sink, token);
                                     lease.reset();
                                     if (ch_results[ch].aborted) {
@@ -1203,6 +1368,12 @@ grpc::Status AsrServiceImpl::Transcribe(
                        "TranscribeOptions.language_id cannot be combined with remote: a remote "
                        "transcription decodes no audio on this server to listen to"});
     }
+    if (options.has_remote() && options.has_audio_embeddings()) {
+        return reject(StreamEndResult::kInvalidMedia,
+                      {grpc::StatusCode::INVALID_ARGUMENT,
+                       "TranscribeOptions.audio_embeddings cannot be combined with remote: a "
+                       "remote transcription decodes no audio on this server to embed"});
+    }
     if (options.has_remote()) {
         if (grpc::Status status = engine::validate_remote_options(options.remote()); !status.ok()) {
             return reject(StreamEndResult::kInvalidMedia, std::move(status));
@@ -1340,6 +1511,31 @@ grpc::Status AsrServiceImpl::Transcribe(
         if (const auto problem = engine::parse_language_id_options(
                 options.language_id(), call.language_model->labels().size(),
                 &call.language_settings);
+            problem.has_value()) {
+            return reject(StreamEndResult::kInvalidMedia,
+                          {grpc::StatusCode::INVALID_ARGUMENT, *problem});
+        }
+    }
+
+    if (options.has_audio_embeddings()) {
+        // And once more: audio embeddings or an error, before any media is
+        // read.
+        const std::string& wanted = options.audio_embeddings().model();
+        call.embedding_model = audio_models_.embedding_model(wanted);
+        if (call.embedding_model == nullptr) {
+            if (audio_models_.embedding_model("") == nullptr) {
+                return reject(StreamEndResult::kInvalidMedia,
+                              {grpc::StatusCode::FAILED_PRECONDITION,
+                               "TranscribeOptions.audio_embeddings: this server loaded no audio "
+                               "embedding model (GRPC_ASR_AUDIO_EMBEDDING_MODELS is empty)"});
+            }
+            return reject(StreamEndResult::kInvalidMedia,
+                          {grpc::StatusCode::INVALID_ARGUMENT,
+                           "audio embedding model '" + wanted + "' is not loaded (loaded: " +
+                               audio_models_.embedding_model_ids() + ")"});
+        }
+        if (const auto problem = engine::parse_audio_embedding_options(
+                options.audio_embeddings(), *call.embedding_model, &call.embedding_settings);
             problem.has_value()) {
             return reject(StreamEndResult::kInvalidMedia,
                           {grpc::StatusCode::INVALID_ARGUMENT, *problem});

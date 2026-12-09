@@ -88,6 +88,8 @@ void verify_catalogue() {
             "the speaker embedding models are listed");
     require(asr::engine::audio_model_ids(AudioModelTask::kLanguageId) == "voxlingua107-ecapa",
             "the spoken language models are listed");
+    require(asr::engine::audio_model_ids(AudioModelTask::kAudioEmbedding) == "clap-htsat-unfused",
+            "the audio embedding models are listed");
 }
 
 // The "pin a|b|c..." lines of the script, split on '|'.

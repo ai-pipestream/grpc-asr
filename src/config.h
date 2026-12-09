@@ -54,6 +54,10 @@ struct Config {
     // ("voxlingua107-ecapa"), under the same rules. Empty means none: a
     // request for language identification fails FAILED_PRECONDITION.
     std::vector<std::string> language_id_models;
+    // Audio embedding models to load beside Whisper
+    // ("clap-htsat-unfused"), under the same rules. Empty means none: a
+    // request for audio embeddings fails FAILED_PRECONDITION.
+    std::vector<std::string> audio_embedding_models;
     // Concurrent transcriptions per model: whisper states created at
     // startup per loaded context.
     size_t concurrency = 2;

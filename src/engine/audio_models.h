@@ -7,6 +7,7 @@
 
 #include "ai/pipestream/asr/v1/asr_service.pb.h"
 #include "config.h"
+#include "engine/audio_embedding_model.h"
 #include "engine/audio_event_model.h"
 #include "engine/audio_model_catalog.h"
 #include "engine/language_id_model.h"
@@ -24,8 +25,8 @@ class ModelPool;
 class AudioModels {
   public:
     // Loads config.audio_event_models, then
-    // config.speaker_embedding_models, then config.language_id_models, each
-    // in order. `pool` names the device; it must outlive this object.
+    // config.speaker_embedding_models, then config.language_id_models, then
+    // config.audio_embedding_models, each in order. `pool` names the device; it must outlive this object.
     AudioModels(const Config& config, const ModelPool& pool);
     ~AudioModels();
 
@@ -55,6 +56,13 @@ class AudioModels {
     // "voxlingua107-ecapa" for messages; empty when none is loaded.
     std::string language_model_ids() const;
 
+    // The loaded audio embedding model called `id`, or the first configured
+    // one when `id` is empty. nullptr when there is no such model.
+    AudioEmbeddingModel* embedding_model(std::string_view id) const;
+
+    // "clap-htsat-unfused" for messages; empty when none is loaded.
+    std::string embedding_model_ids() const;
+
     // One AudioModelInfo per loaded model, in configuration order.
     void describe(ai::pipestream::asr::v1::GetServiceInfoResponse* response) const;
 
@@ -67,6 +75,7 @@ class AudioModels {
     std::vector<Loaded<AudioEventModel>> event_models_;
     std::vector<Loaded<SpeakerEmbeddingModel>> speaker_models_;
     std::vector<Loaded<LanguageIdModel>> language_models_;
+    std::vector<Loaded<AudioEmbeddingModel>> embedding_models_;
 };
 
 }  // namespace asr::engine

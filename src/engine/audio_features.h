@@ -1,10 +1,22 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <vector>
 
 namespace asr::engine {
+
+// How the centres of the mel filters are spaced, and whether each filter is
+// scaled to unit area.
+enum class MelFilters {
+    // The HTK mel scale, filters of unit height: torchaudio's defaults.
+    kHtk,
+    // Slaney's scale (linear below 1 kHz, logarithmic above) with each
+    // filter divided by half its width in hertz: librosa's defaults, which
+    // CLAP was trained on.
+    kSlaney,
+};
 
 // Settings of a log-mel spectrogram as torchaudio computes it
 // (transforms.MelSpectrogram followed by AmplitudeToDB), which is what the
@@ -17,8 +29,9 @@ struct LogMelConfig {
     double f_min = 0.0;
     double f_max = 8000.0;
     // AmplitudeToDB(top_db): values more than this below the loudest value
-    // of the clip are raised to that floor.
-    double top_db = 120.0;
+    // of the clip are raised to that floor. Unset: no such floor.
+    std::optional<double> top_db = 120.0;
+    MelFilters filters = MelFilters::kHtk;
 };
 
 // A log-mel spectrogram: n_mels rows of `frames` values each, in decibels.
@@ -33,8 +46,8 @@ struct LogMel {
 
 // Computes log-mel spectrograms of mono PCM, matching torchaudio's defaults
 // for everything LogMelConfig does not name: a periodic Hann window, a
-// centered STFT with reflect padding, the power spectrum, HTK mel filters
-// without area normalization, and 10 * log10(max(power, 1e-10)).
+// centered STFT with reflect padding, the power spectrum, triangular mel
+// filters (LogMelConfig::filters), and 10 * log10(max(power, 1e-10)).
 //
 // This runs on the CPU, like Whisper's own mel front end: it is signal
 // processing over a few thousand samples, not model inference.

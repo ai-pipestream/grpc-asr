@@ -73,6 +73,15 @@ ggml_tensor* AudioGraphRuntime::weight_2d(const std::string& name, size_t rows, 
     return tensor;
 }
 
+ggml_tensor* AudioGraphRuntime::weight_4d(const std::string& name, size_t n0, size_t n1,
+                                          size_t n2, size_t n3) {
+    ggml_tensor* tensor = ggml_new_tensor_4d(
+        weights_ctx_, GGML_TYPE_F32, static_cast<int64_t>(n0), static_cast<int64_t>(n1),
+        static_cast<int64_t>(n2), static_cast<int64_t>(n3));
+    ggml_set_name(tensor, name.c_str());
+    return tensor;
+}
+
 void AudioGraphRuntime::allocate_weights() {
     weights_buffer_ = ggml_backend_alloc_ctx_tensors(weights_ctx_, main_backend_);
     if (weights_buffer_ == nullptr) {
