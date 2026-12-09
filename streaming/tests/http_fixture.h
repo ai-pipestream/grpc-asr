@@ -1,6 +1,9 @@
 #pragma once
 #include "http.h"
 #include <arpa/inet.h>
+#ifdef __APPLE__
+#include <poll.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 #include <atomic>
@@ -50,6 +53,12 @@ struct Fixture {
           "fixture listen failed");
     url = "http://127.0.0.1:" + std::to_string(ntohs(address.sin_port)) + "/feed?private-token=secret";
     thread = std::jthread([&, serve = std::move(serve)] {
+#ifdef __APPLE__
+      // Darwin's shutdown() does not wake accept() on a listening socket, so a
+      // fixture no client reached would never join. Wait in slices instead.
+      pollfd waiting{listener, POLLIN, 0};
+      while (::poll(&waiting, 1, 20) <= 0) if (stop) return;
+#endif
       const int fd = ::accept(listener, nullptr, nullptr);
       if (fd < 0) return;
       { std::lock_guard lock(mutex); client = fd; }

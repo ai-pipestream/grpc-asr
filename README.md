@@ -60,7 +60,8 @@ device under `cuda`, where startup runs one second of silence through it and
 fails unless every compute node of its encoder, predictor and joint graphs
 ran on the device (`grpc-asr placement: <id> (Parakeet) full graph on
 CUDA<n> (...)`). Under `openvino` it stops startup: Parakeet has not been
-qualified on ggml's OpenVINO backend. The Silero VAD runs on the CPU in every image,
+qualified on ggml's OpenVINO backend. Under `metal` it stops startup too:
+Parakeet has no qualified Metal path. The Silero VAD runs on the CPU in every image,
 one model state per stream, and its placement line says so.
 
 Speech requests select fixed windows or speech-aware boundaries. Mount Silero
@@ -342,6 +343,22 @@ graph, plus the whisper OpenVINO encoder; needs OpenVINO 2026 or newer, its
 TBB, and the OpenCL headers and ICD loader at build time, and ships as
 `Dockerfile.openvino`).
 
+Apple Silicon: `-DGRPC_ASR_METAL=ON` (ggml's Metal backend; native arm64
+macOS only, refused anywhere else) with `GRPC_ASR_BACKEND=metal`. The build
+needs the Command Line Tools and Homebrew's cmake, pkg-config, ffmpeg, grpc,
+protobuf and openssl@3; no full Xcode. `scripts/build-macos-metal.sh`
+configures, builds and runs the tests, and `scripts/run-macos-metal.sh`
+starts the server on the Metal device. A Metal build adds
+`transcriber-metal-test`, `asr-service-metal-test` and one
+`<audio model>-metal-test` per audio model, which fail unless Whisper and
+the audio models run every compute node on the Metal device. Homebrew's
+ffmpeg has no libvorbis encoder, so the build script authors fixtures
+through `tests/macos_fixture_ffmpeg.py`. macOS builds demux in the process
+(`GRPC_ASR_NATIVE_DEMUX`, see docs/design.md) and leave ggml's Accelerate
+BLAS device out, so `GRPC_ASR_BACKEND=cpu` there is one device, as on Linux,
+and slower than Accelerate would make it. There is no macOS image: Metal
+does not reach into a Linux container.
+
 ## Run
 
 ```bash
@@ -356,7 +373,8 @@ picks a subset, unset discovers all.
 | Env | Default | Meaning |
 |---|---|---|
 | `GRPC_ASR_LISTEN_ADDRESS` | `0.0.0.0:50055` | listen address |
-| `GRPC_ASR_BACKEND` | `cuda` | `cuda` \| `openvino` \| `cpu`; never silently substituted |
+| `GRPC_ASR_BACKEND` | `cuda` | `cuda` \| `openvino` \| `cpu` \| `metal` (Apple Silicon builds with `-DGRPC_ASR_METAL=ON`); never silently substituted |
+| `GRPC_ASR_METAL_DEVICE` | `0` | Metal device index for the `metal` backend; startup fails when the build has no Metal backend, when Metal has no such device, or when the warmup pass puts any Whisper compute node elsewhere |
 | `GRPC_ASR_CUDA_DEVICE` | `0` | CUDA device index for the `cuda` backend; startup fails when CUDA has no such device (no `--gpus all`, a driver that did not start, an index past the last card), when a Whisper state does not open it, or when the warmup pass puts any Whisper compute node elsewhere |
 | `GRPC_ASR_OPENVINO_MODE` | `full` | how the `openvino` backend runs Whisper: `full` puts the whole graph (conv, encoder, cross-attention and decoder) on the device and fails startup unless a warmup pass shows every compute node there; `encoder` runs only the encoder on the device from a converted IR and decodes on CPU. Never switched for you; see [Whisper on an Intel GPU](#whisper-on-an-intel-gpu) |
 | `GRPC_ASR_OPENVINO_DEVICE` | `GPU` | OpenVINO device for the `openvino` backend, e.g. `GPU.1` on a multi-GPU host (OpenVINO names a lone GPU `GPU` and several `GPU.0`, `GPU.1`, ...); the OpenVINO image ships only the GPU plugin, a device OpenVINO cannot open stops the boot, and device lists (`AUTO:`, `HETERO:`, `MULTI:`, `BATCH:`) are refused because OpenVINO could move work to CPU through them |
@@ -368,7 +386,7 @@ picks a subset, unset discovers all.
 | `GRPC_ASR_LANGUAGE_ID_MODELS` | *(empty, off)* | comma list of spoken language models to load beside Whisper (`voxlingua107-ecapa`), on the same device; the first is the default of `TranscribeOptions.language_id`. Same rules as `GRPC_ASR_AUDIO_EVENT_MODELS` |
 | `GRPC_ASR_AUDIO_EMBEDDING_MODELS` | *(empty, off)* | comma list of audio embedding models to load beside Whisper (`clap-htsat-unfused`), on the same device; the first is the default of `TranscribeOptions.audio_embeddings`. Same rules as `GRPC_ASR_AUDIO_EVENT_MODELS` |
 | `GRPC_ASR_CONCURRENCY` | `2` | whisper states per model (concurrent transcriptions) |
-| `GRPC_ASR_WARMUP` | `1` | run a 1 s digital-silence inference pass on every pooled whisper state before listening (`0` disables); warmup failures exit non-zero at startup. `0` is refused with `GRPC_ASR_BACKEND=cuda` and with `GRPC_ASR_OPENVINO_MODE=full`, whose placement checks run on this pass |
+| `GRPC_ASR_WARMUP` | `1` | run a 1 s digital-silence inference pass on every pooled whisper state before listening (`0` disables); warmup failures exit non-zero at startup. `0` is refused with `GRPC_ASR_BACKEND=cuda`, with `GRPC_ASR_BACKEND=metal` and with `GRPC_ASR_OPENVINO_MODE=full`, whose placement checks run on this pass |
 | `GRPC_ASR_QUEUE_TIMEOUT_SECONDS` | `1800` | how long a stream waits for a free whisper state before `RESOURCE_EXHAUSTED`; `0` waits as long as the client does |
 | `GRPC_ASR_MAX_MEDIA_BYTES` | `268435456` | upload cap, overrun is `RESOURCE_EXHAUSTED` |
 | `GRPC_ASR_MAX_DURATION_SECONDS` | `14400` | media duration cap, overrun is `RESOURCE_EXHAUSTED` |
@@ -520,6 +538,7 @@ PyTorch checkpoints of ECAPA, of the language model and of CLAP, read as
 data by a reader that unpickles nothing and calls nothing) and the model runs as a ggml graph, like Whisper (`cuda`: ggml's CUDA backend on
 `GRPC_ASR_CUDA_DEVICE`; `openvino`: ggml's OpenVINO backend on
 `GRPC_ASR_OPENVINO_DEVICE`, which needs `GRPC_ASR_OPENVINO_MODE=full`;
+`metal`: ggml's Metal backend on `GRPC_ASR_METAL_DEVICE`;
 `cpu`: the explicit CPU backend). No ONNX Runtime, no PyTorch. A warmup
 inference at startup must run every compute node of the network on that
 device or the server does not start, and the log says what was loaded

@@ -83,6 +83,14 @@ set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 set(GGML_CUDA ${GRPC_ASR_CUDA} CACHE BOOL "" FORCE)
 set(GGML_METAL ${GRPC_ASR_METAL} CACHE BOOL "" FORCE)
 set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "" FORCE)
+if(APPLE)
+  # On Apple ggml also builds an Accelerate BLAS device by default and gives
+  # it the MUL_MAT nodes, so GRPC_ASR_BACKEND=cpu would run on two ggml
+  # devices: the "full graph on CPU" line would be untrue and placement-test's
+  # CPU case fails ("every encoder node ran on the CPU device"). Linux builds
+  # have no BLAS device; the Apple build matches them.
+  set(GGML_BLAS OFF CACHE BOOL "" FORCE)
+endif()
 set(WHISPER_OPENVINO ${GRPC_ASR_OPENVINO} CACHE BOOL "" FORCE)
 set(GGML_OPENVINO ${GRPC_ASR_OPENVINO} CACHE BOOL "" FORCE)
 set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)

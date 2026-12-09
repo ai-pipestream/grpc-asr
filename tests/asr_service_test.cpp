@@ -1493,7 +1493,9 @@ void verify_per_channel_stereo(const std::shared_ptr<grpc::Channel>& channel,
     // byte-identical Document with sorted ["C1", "C2"] speakers.
     base_config.concurrency = 2;
     base_config.threads = 2;
-    base_config.warmup = false;
+    // The Metal backend checks every graph's placement in the warmup pass and
+    // refuses to start without it, so the dual pool keeps the warmup there.
+    base_config.warmup = base_config.backend == "metal";
     asr::engine::ModelPool dual_pool(base_config);
     asr::engine::AudioModels dual_svc_audio(base_config, dual_pool);
     asr::AsrServiceImpl dual_svc(base_config, dual_pool, dual_svc_audio);
@@ -1955,6 +1957,12 @@ void verify_cancel_video(const std::shared_ptr<grpc::Channel>& channel,
             "the server serves the next stream after the cancel: " + next.status.error_message());
 }
 
+// Whether `device` is where an audio model must load on the backend under
+// test: the CPU device, or under GRPC_ASR_TEST_BACKEND=metal the Metal one.
+bool on_tested_device(const asr::Config& config, const std::string& device) {
+    return config.backend == "metal" ? device.starts_with("MTL") : device == "CPU";
+}
+
 // Sound event tags on the Transcribe stream (TranscribeOptions.audio_events).
 //
 // The refusals need no audio model: a server that loaded none says so, and
@@ -2237,8 +2245,9 @@ bool verify_audio_events(const std::shared_ptr<grpc::Channel>& channel, asr::Con
                     model.class_count() == 527 && model.window_ms() == 10120 &&
                     model.embedding_dimensions() == 0,
                 "id, task, class count and window");
-        require(model.device() == "CPU", "the cpu backend's audio model is on the CPU: " +
-                                             model.device());
+        require(on_tested_device(config, model.device()),
+                "the " + config.backend + " backend's audio model is on its device: " +
+                    model.device());
         require(model.compute_nodes() > 0 &&
                     model.compute_nodes_on_device() == model.compute_nodes(),
                 "every compute node is on the device");
@@ -2605,8 +2614,9 @@ bool verify_speaker_embeddings(const std::shared_ptr<grpc::Channel>& channel, as
                     model.embedding_dimensions() == 192 && model.window_ms() == 3000 &&
                     model.class_count() == 0,
                 "id, task, dimensions and window");
-        require(model.device() == "CPU",
-                "the cpu backend's speaker model is on the CPU: " + model.device());
+        require(on_tested_device(config, model.device()),
+                "the " + config.backend + " backend's speaker model is on its device: " +
+                    model.device());
         require(model.compute_nodes() > 0 &&
                     model.compute_nodes_on_device() == model.compute_nodes(),
                 "every compute node is on the device");
@@ -3084,8 +3094,9 @@ bool verify_language_id(const std::shared_ptr<grpc::Channel>& channel, asr::Conf
                     model.class_count() == 107 && model.window_ms() == 3000 &&
                     model.embedding_dimensions() == 0,
                 "id, task, languages and window");
-        require(model.device() == "CPU",
-                "the cpu backend's language model is on the CPU: " + model.device());
+        require(on_tested_device(config, model.device()),
+                "the " + config.backend + " backend's language model is on its device: " +
+                    model.device());
         require(model.compute_nodes() > 0 &&
                     model.compute_nodes_on_device() == model.compute_nodes(),
                 "every compute node is on the device");
@@ -3676,8 +3687,9 @@ bool verify_audio_embeddings(const std::shared_ptr<grpc::Channel>& channel, asr:
             require(info.audio_models(i).sample_rate_hz() == 16000,
                     info.audio_models(i).id() + " hears the transcript's 16 kHz audio");
         }
-        require(described.device() == "CPU",
-                "the cpu backend's audio embedding model is on the CPU: " + described.device());
+        require(on_tested_device(config, described.device()),
+                "the " + config.backend + " backend's audio embedding model is on its device: " +
+                    described.device());
         require(described.compute_nodes() > 0 &&
                     described.compute_nodes_on_device() == described.compute_nodes(),
                 "every compute node is on the device");
@@ -3717,10 +3729,21 @@ void verify_service_info(const std::shared_ptr<grpc::Channel>& channel, const as
     require(stub->GetServiceInfo(&context, request, &info).ok(), "GetServiceInfo OK");
     require(!info.version().empty(), "version reported");
     require(!info.whisper_version().empty(), "whisper version reported");
-    require(info.backend() == "cpu", "backend reported");
-    require(info.has_backend_enum() && info.backend_enum() == asrv1::COMPUTE_BACKEND_CPU,
-            "backend_enum reported for cpu");
+    // The backend the pool was started on (GRPC_ASR_TEST_BACKEND), as text and
+    // as the typed enum.
+    require(info.backend() == config.backend,
+            "backend reported as " + config.backend + ", got " + info.backend());
+    const auto expected_backend = asr::parse_compute_backend(config.backend);
+    require(expected_backend.has_value() && info.has_backend_enum() &&
+                info.backend_enum() == *expected_backend,
+            "backend_enum reported for " + config.backend);
     {
+        asrv1::GetServiceInfoResponse metal_info;
+        asr::populate_service_info_backend("metal", &metal_info);
+        require(metal_info.backend() == "metal" && metal_info.has_backend_enum() &&
+                    metal_info.backend_enum() == asrv1::COMPUTE_BACKEND_METAL,
+                "metal maps to COMPUTE_BACKEND_METAL");
+
         asrv1::GetServiceInfoResponse cuda_info;
         asr::populate_service_info_backend("cuda", &cuda_info);
         require(cuda_info.backend() == "cuda" && cuda_info.has_backend_enum() &&
@@ -3914,8 +3937,10 @@ int main() {
     config.backend = "cpu";
     if (const char* backend = env_or_null("GRPC_ASR_TEST_BACKEND")) {
         config.backend = backend;
-        require(config.backend == "cpu" || config.backend == "cuda" || config.backend == "metal",
-                "GRPC_ASR_TEST_BACKEND must be cpu, cuda or metal");
+        // The two backends this test is registered for. The cases below
+        // name the device each one must report.
+        require(config.backend == "cpu" || config.backend == "metal",
+                "GRPC_ASR_TEST_BACKEND must be cpu or metal");
     }
     config.models_dir = std::filesystem::path(model).parent_path().string();
     config.models = {"tiny.en"};

@@ -9,6 +9,7 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
+#include <poll.h>
 #endif
 
 #include <algorithm>
@@ -738,6 +739,15 @@ void MetricsHttpServer::serve() {
     constexpr std::chrono::milliseconds kMaximumBackoff{1000};
     std::chrono::milliseconds backoff{0};
     while (!stopping_.load()) {
+#ifdef __APPLE__
+        // Darwin's shutdown() does not wake a thread blocked in accept() on
+        // a listening socket, so the destructor would wait forever. Wait for
+        // a connection in slices and look at stopping_ between them.
+        pollfd waiting{listen_fd_, POLLIN, 0};
+        if (::poll(&waiting, 1, 100) <= 0) {
+            continue;
+        }
+#endif
         const int client = asr::cloexec_accept(listen_fd_);
         if (client < 0) {
             if (stopping_.load()) {

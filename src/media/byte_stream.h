@@ -315,7 +315,9 @@ class ByteStream {
     std::condition_variable_any grew_;
     std::string bytes_;
     int memfd_ = -1;
+#ifdef __linux__
     bool sealed_ = false;
+#endif
     uint64_t total_size_ = 0;
     uint64_t hash_ = 14695981039346656037ULL;
     bool complete_ = false;

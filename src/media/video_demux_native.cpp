@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdarg>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <mutex>
 #include <optional>
