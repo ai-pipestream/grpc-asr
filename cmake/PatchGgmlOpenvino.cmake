@@ -56,10 +56,16 @@
 #    audio input and its sampling on the device were refused or mistranslated.
 #    Together with cmake/PatchLlamaFixedGraphs.cmake, which makes llama.cpp
 #    build one graph for every step, three things make it run:
-#    - ARGMAX, as a TopK of one over the last axis (first of equal maxima, as
-#      ggml has it). It is what llama.cpp's greedy sampler adds to the graph,
-#      so the next token is chosen on the device; without it llama.cpp falls
+#    - ARGMAX, over the last axis: the largest value of the row, the positions
+#      equal to it, and the smallest of those (first of equal maxima, as ggml
+#      has it). It is what llama.cpp's greedy sampler adds to the graph, so
+#      the next token is chosen on the device; without it llama.cpp falls
 #      back to copying every score to host memory, which grpc-asr refuses.
+#      Not a TopK of one: its index output as the graph's result runs on
+#      OpenVINO's CPU device and is refused by the GPU plugin on the Arc B70
+#      (2026.4.1: "Unexpected layout of input memory for result", the result
+#      typed f16 like TopK's values while the memory is i32), also with a
+#      Convert or a Reshape behind the TopK.
 #    - The reshape in front of that ARGMAX keeps one row of any length. The
 #      backend's shape rules for RESHAPE fixed the row to the size it had in
 #      the step that was translated, a step that asked for no token.
@@ -285,17 +291,16 @@ if(ggml_ov_done EQUAL -1)
 endif()
 
 # --- 4. a caption model's text graph ------------------------------------------
+# The ARGMAX translation is at its second form. A tree patched with the first
+# one (a TopK whose index output was the graph's result, which OpenVINO's GPU
+# plugin refuses) is taken back to the upstream text first.
 file(READ "${ggml_ov_directory}/openvino/op/argsort.cpp" ggml_ov_text)
-string(FIND "${ggml_ov_text}" "translate_argmax" ggml_ov_done)
+string(FIND "${ggml_ov_text}" "ARGMAX v2" ggml_ov_done)
 if(ggml_ov_done EQUAL -1)
-  asr_ggml_ov_replace(
-    [=[
-
-}  // namespace op
-]=]
-    [=[
-
-// grpc-asr (cmake/PatchWhisperOpenvinoCaption.cmake): ARGMAX, so a greedy
+  string(FIND "${ggml_ov_text}" "translate_argmax" ggml_ov_first_form)
+  if(NOT ggml_ov_first_form EQUAL -1)
+    asr_ggml_ov_replace(
+      [=[// grpc-asr (cmake/PatchWhisperOpenvinoCaption.cmake): ARGMAX, so a greedy
 // sampler's choice of the next token is part of the device's graph. ggml takes
 // the first of equal maxima along its axis 0, which is the last axis here.
 OutputVector translate_argmax(const NodeContext & context) {
@@ -309,6 +314,74 @@ OutputVector translate_argmax(const NodeContext & context) {
                                                     context.get_output_type(), true);
 
     return rename_outputs_with_suffix({topk->output(1)}, context.get_name());
+}
+
+]=]
+      ""
+      "first ARGMAX translation")
+  endif()
+  asr_ggml_ov_replace(
+    [=[#include <openvino/op/constant.hpp>
+]=]
+    [=[#include <openvino/op/constant.hpp>
+#include <openvino/op/equal.hpp>
+#include <openvino/op/gather.hpp>
+#include <openvino/op/range.hpp>
+#include <openvino/op/reduce_max.hpp>
+#include <openvino/op/reduce_min.hpp>
+#include <openvino/op/select.hpp>
+#include <openvino/op/shape_of.hpp>
+]=]
+    "ARGMAX includes")
+  asr_ggml_ov_replace(
+    [=[#include <openvino/op/squeeze.hpp>
+]=]
+    [=[#include <openvino/op/squeeze.hpp>
+#include <openvino/op/subtract.hpp>
+]=]
+    "ARGMAX includes, subtract")
+  asr_ggml_ov_replace(
+    [=[
+
+
+}  // namespace op
+]=]
+    [=[
+
+
+// grpc-asr (cmake/PatchGgmlOpenvino.cmake, ARGMAX v2): a greedy sampler's choice
+// of the next token is part of the device's graph. ggml takes the first of
+// equal maxima along its axis 0, which is the last axis here: the largest
+// value of the row, the positions that hold it, and the smallest of those.
+// Every operation has one output. A TopK of one, with the model's result on
+// its index output, is refused by OpenVINO's GPU plugin, which gives that
+// result the type of TopK's value output ("Unexpected layout of input memory
+// for result"); a Convert or a Reshape in between does not change that. A row
+// with no largest value (NaN) gives the last position, which is still a valid
+// index.
+OutputVector translate_argmax(const NodeContext & context) {
+    num_inputs_check(context, 1, 1);
+
+    auto input = process_view_input_new(context, 0);
+    const auto index_type = context.get_output_type();
+
+    auto last_axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {-1});
+    auto zero = ov::op::v0::Constant::create(index_type, {}, {0});
+    auto one = ov::op::v0::Constant::create(index_type, {}, {1});
+
+    auto row_length = std::make_shared<ov::op::v0::Squeeze>(
+        std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(input, index_type), last_axis,
+                                             ov::op::v0::Constant::create(ov::element::i64, {}, {0})),
+        ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
+    auto positions = std::make_shared<ov::op::v4::Range>(zero, row_length, one, index_type);
+    auto last_position = std::make_shared<ov::op::v1::Subtract>(row_length, one);
+
+    auto largest = std::make_shared<ov::op::v1::ReduceMax>(input, last_axis, true);
+    auto is_largest = std::make_shared<ov::op::v1::Equal>(input, largest);
+    auto candidates = std::make_shared<ov::op::v1::Select>(is_largest, positions, last_position);
+    auto first = std::make_shared<ov::op::v1::ReduceMin>(candidates, last_axis, true);
+
+    return rename_outputs_with_suffix({first}, context.get_name());
 }
 
 }  // namespace op

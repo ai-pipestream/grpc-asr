@@ -484,7 +484,11 @@ CPU device before it was fixed:
   computes the sampler in every step.
 - The backend had no ARGMAX, so llama.cpp chose the token in host memory,
   and its RESHAPE rules froze the row in front of the argmax at the size of
-  the first step. Both are added to the backend.
+  the first step. Both are added to the backend. The argmax is built from
+  operations with one output each (largest value of the row, the positions
+  equal to it, the smallest of those): a TopK of one ran on OpenVINO's CPU
+  device, and the GPU plugin on the Arc B70 refused its index output as
+  the graph's result.
 
 The switches are `asr_llama_set_one_input_graph` and
 `asr_mtmd_set_fixed_audio_window` (`cmake/PatchLlamaFixedGraphs.cmake`),
