@@ -359,10 +359,7 @@ Backend variants: `-DGRPC_ASR_CUDA=ON` (GGML CUDA) and
 `-DGRPC_ASR_OPENVINO=ON` (ggml's OpenVINO backend for the whole Whisper
 graph, plus the whisper OpenVINO encoder; needs OpenVINO 2026 or newer, its
 TBB, and the OpenCL headers and ICD loader at build time, and ships as
-`Dockerfile.openvino`). `-DGRPC_ASR_VULKAN=ON` adds ggml's Vulkan backend
-beside OpenVINO for the audio caption model alone (needs the Vulkan
-headers and loader, `glslc` and the SPIR-V headers at build time);
-`Dockerfile.openvino` sets it.
+`Dockerfile.openvino`).
 
 ## Run
 
@@ -389,7 +386,7 @@ picks a subset, unset discovers all.
 | `GRPC_ASR_SPEAKER_EMBEDDING_MODELS` | *(empty, off)* | comma list of speaker embedding models to load beside Whisper (`ecapa-voxceleb`), on the same device; the first is the default of `TranscribeOptions.speaker_embeddings`. Same rules as `GRPC_ASR_AUDIO_EVENT_MODELS` |
 | `GRPC_ASR_LANGUAGE_ID_MODELS` | *(empty, off)* | comma list of spoken language models to load beside Whisper (`voxlingua107-ecapa`), on the same device; the first is the default of `TranscribeOptions.language_id`. Same rules as `GRPC_ASR_AUDIO_EVENT_MODELS` |
 | `GRPC_ASR_AUDIO_EMBEDDING_MODELS` | *(empty, off)* | comma list of audio embedding models to load beside Whisper (`clap-htsat-unfused`), on the same device; the first is the default of `TranscribeOptions.audio_embeddings`. Same rules as `GRPC_ASR_AUDIO_EVENT_MODELS` |
-| `GRPC_ASR_AUDIO_CAPTION_MODELS` | *(empty, off)* | comma list of audio caption models to load beside Whisper (`qwen3-omni-captioner`, about 21 GiB on the device; `qwen3-asr-0.6b`, the small stand-in), on the same device; the first is the default of `TranscribeOptions.audio_captions`. Same rules as `GRPC_ASR_AUDIO_EVENT_MODELS`, and one difference: with `GRPC_ASR_BACKEND=openvino` a caption model runs on the same card through Vulkan, see [Audio captions](#audio-captions) |
+| `GRPC_ASR_AUDIO_CAPTION_MODELS` | *(empty, off)* | comma list of audio caption models to load beside Whisper (`qwen3-omni-captioner`, about 21 GiB on the device; `qwen3-asr-0.6b`, the small stand-in), on the same device; the first is the default of `TranscribeOptions.audio_captions`. Same rules as `GRPC_ASR_AUDIO_EVENT_MODELS`, and one more: a caption model is refused at startup with `GRPC_ASR_BACKEND=openvino`, see [Audio captions](#audio-captions) |
 | `GRPC_ASR_CONCURRENCY` | `2` | whisper states per model (concurrent transcriptions) |
 | `GRPC_ASR_WARMUP` | `1` | run a 1 s digital-silence inference pass on every pooled whisper state before listening (`0` disables); warmup failures exit non-zero at startup. `0` is refused with `GRPC_ASR_BACKEND=cuda` and with `GRPC_ASR_OPENVINO_MODE=full`, whose placement checks run on this pass |
 | `GRPC_ASR_QUEUE_TIMEOUT_SECONDS` | `1800` | how long a stream waits for a free whisper state before `RESOURCE_EXHAUSTED`; `0` waits as long as the client does |
@@ -625,21 +622,13 @@ memory:
 grpc-asr audio model loaded: qwen3-asr-0.6b (audio captions, a stand-in that writes what is spoken) on CPU; weights 966.2 MiB and working memory 480.0 MiB on the device, 0.0 MiB in host memory; compute nodes on the device: 4390/4390
 ```
 
-**Backends.** `cuda` and `cpu` run a caption model on the server's own
-device. Under `openvino` it runs on the same card by another route. ggml's
-OpenVINO backend runs text models only (llama.cpp documents multimodal
-input there as work in progress): it takes neither the audio encoder's
-graph nor the encoder's output as the text model's input. So the OpenVINO
-image is also built with ggml's Vulkan backend (`-DGRPC_ASR_VULKAN=ON`) and
-carries the Vulkan loader and Mesa's Intel driver. At startup the server
-finds the Vulkan device that sits at the PCI address of the OpenVINO
-device, loads the caption model there, and holds it to the same rule: every
-compute node on that device, or the server does not start. Whisper and the
-other audio models stay on OpenVINO. An OpenVINO device that is not a card
-(`CPU`), a build without Vulkan, and a container without a Vulkan driver
-for the card are each refused at startup, in words. The startup line and
-`AudioModelInfo.device` name the route:
-`Vulkan0 (Intel(R) Arc(TM) ... at 0000:03:00.0)`.
+**Backends.** `cuda` and `cpu` run a caption model. `openvino` does not:
+ggml's OpenVINO backend translates a fixed set of graph shapes, and the
+audio encoder's graph is not among them (its convolution front end and its
+repeated position embeddings fail in translation). The server therefore
+refuses a caption model at startup with `GRPC_ASR_BACKEND=openvino` and
+says why, instead of failing on the first window. llama.cpp's own Intel
+paths are SYCL and Vulkan, which this build does not carry.
 
 **The stand-in.** `qwen3-asr-0.6b` is Qwen3-ASR-0.6B as converted and
 published by ggml-org: the same construction (the same audio front end in
@@ -652,16 +641,10 @@ marked wherever it appears: `stand-in` in `scripts/fetch-audio-models.sh
 
 **What has been run.** The runtime, the stream and the stand-in are tested
 on the CPU backend (`audio-caption-model-test`, `audio-captioner-test`,
-`asr-service-test`) and, with the stand-in, on a CUDA card
-(`audio-caption-model-cuda-test`, `scripts/test/gpu-placement-cuda-test.sh`:
-4390 of 4390 compute nodes on an RTX 4080 SUPER). The Vulkan route is
-tested where the card is (`audio-caption-model-vulkan-test` with
-`GRPC_ASR_TEST_OPENVINO_DEVICE=GPU`, `scripts/test/gpu-placement-test.sh`);
-it skips in an image build, which has no card, and it has not been run on an
-Intel card yet. `qwen3-omni-captioner` itself has not been run by this
-project yet: no machine it was built on had 21 GiB free on one device. Its
-pin states which bytes the server will load, not that they have been seen
-to work.
+`asr-service-test`). `qwen3-omni-captioner` itself has not been run by this
+project yet: no machine it was built on had 21 GiB free on one CUDA device.
+Its pin states which bytes the server will load, not that they have been
+seen to work.
 
 ## Docker
 

@@ -213,43 +213,6 @@ OpenvinoGgmlDevice find_openvino_ggml_device(const std::string& requested) {
     return found;
 }
 
-bool vulkan_built() {
-    return ggml_backend_reg_by_name("Vulkan") != nullptr;
-}
-
-VulkanGgmlDevice find_vulkan_ggml_device(const std::string& pci, const std::string& requirement) {
-    ggml_backend_reg_t registry = ggml_backend_reg_by_name("Vulkan");
-    if (registry == nullptr) {
-        throw std::invalid_argument(requirement + ": this build has no ggml Vulkan backend "
-                                                  "(available: " +
-                                    backend_names() + "); build with -DGRPC_ASR_VULKAN=ON");
-    }
-    if (pci.empty()) {
-        throw std::invalid_argument(requirement +
-                                    ": the device is not a card on the PCI bus, so there is no "
-                                    "Vulkan device to match it with");
-    }
-    std::string seen;
-    for (size_t i = 0; i < ggml_backend_reg_dev_count(registry); i++) {
-        ggml_backend_dev_t device = ggml_backend_reg_dev_get(registry, i);
-        ggml_backend_dev_props props{};
-        ggml_backend_dev_get_props(device, &props);
-        const std::string at = props.device_id != nullptr ? props.device_id : "";
-        if (at == pci) {
-            return {.device = device,
-                    .name = ggml_backend_dev_name(device),
-                    .description = ggml_backend_dev_description(device)};
-        }
-        seen += (seen.empty() ? "" : ", ") + std::string(ggml_backend_dev_name(device)) + " (" +
-                ggml_backend_dev_description(device) + (at.empty() ? "" : " at " + at) + ")";
-    }
-    throw std::invalid_argument(
-        requirement + ": no Vulkan device is the card at " + pci + "; Vulkan sees " +
-        (seen.empty() ? std::string("no GPU at all") : seen) +
-        ". The container needs the card's render node (--device /dev/dri and the render "
-        "group) and its Vulkan driver; nothing runs on another device instead");
-}
-
 CudaGgmlDevice find_cuda_ggml_device(int cuda_device) {
     ggml_backend_reg_t registry = ggml_backend_reg_by_name("CUDA");
     if (registry == nullptr) {

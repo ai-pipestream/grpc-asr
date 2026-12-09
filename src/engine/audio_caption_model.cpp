@@ -92,21 +92,19 @@ AudioCaptionModel::AudioCaptionModel(std::string id, const std::string& model_pa
                            ? device_.device
                            : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     // ggml's OpenVINO backend translates the graphs of Whisper, of a text
-    // model and of this service's own audio models. llama.cpp documents it
-    // as text only: it does not take the audio encoder's graph, nor the
-    // encoder's output as the text model's input. Under the openvino
-    // backend the server therefore loads a caption model on the same card
-    // through ggml's Vulkan backend (engine/audio_models.cpp) and never
-    // hands this class the OpenVINO device; if something does, it is said
-    // here, at startup, in words.
+    // model and of this service's own audio models, and not the graph of
+    // llama.cpp's audio encoder (its convolution front end and its repeated
+    // position embeddings are refused in translation). Said here, at
+    // startup, in words, rather than as an OpenVINO exception out of the
+    // first window.
     if (device_.device != nullptr &&
         std::string_view(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device_.device))) ==
             "OPENVINO") {
         throw std::invalid_argument(
             device_.requirement + ": " + what + " cannot run on " + device_.label +
-            ": ggml's OpenVINO backend runs text models and not the audio input of a caption "
-            "model, and nothing runs on the CPU instead. Under GRPC_ASR_BACKEND=openvino the "
-            "server loads a caption model on the same card through ggml's Vulkan backend");
+            ": this build's OpenVINO backend does not run the audio encoder of a caption "
+            "model, and nothing runs on the CPU instead. Audio captions need "
+            "GRPC_ASR_BACKEND=cuda (or cpu); leave GRPC_ASR_AUDIO_CAPTION_MODELS empty here");
     }
     const std::lock_guard<std::mutex> lock(g_inference);
     try {

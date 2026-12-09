@@ -1322,10 +1322,7 @@ message AudioModelInfo {
   // The device the model's graph runs on, as read back from the runtime
   // after a warmup inference: "CUDA0 (NVIDIA GeForce RTX 4080 SUPER)",
   // "OpenVINO GPU (Intel(R) Arc(TM) ...)", or "CPU" when the server runs
-  // with the cpu backend. Never a device other than the server's backend
-  // selects. One model reaches that device by another route: under the
-  // openvino backend an audio caption model runs on the same card through
-  // Vulkan, "Vulkan0 (Intel(R) Arc(TM) ... at 0000:03:00.0)".
+  // with the cpu backend. Never a device other than the server's backend.
   string device = 3;
   // Bytes of weights the model holds on that device.
   uint64 weights_bytes = 4;

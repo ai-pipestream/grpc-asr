@@ -117,10 +117,6 @@ class ModelPool {
     // The setting that selected it, for error messages:
     // "GRPC_ASR_BACKEND=cuda".
     const std::string& compute_device_requirement() const { return compute_device_requirement_; }
-    // Where that device sits on the PCI bus ("0000:03:00.0") under openvino
-    // in full mode on a GPU; empty otherwise. A model ggml's OpenVINO
-    // backend cannot run finds the same card's Vulkan device by it.
-    const std::string& compute_device_pci() const { return compute_device_pci_; }
 
     // Whisper compute nodes that ran outside the selected device since
     // startup finished (cuda and OpenVINO full mode; startup itself fails on
@@ -145,7 +141,6 @@ class ModelPool {
     ggml_backend_dev_t compute_device_ = nullptr;
     std::string compute_device_label_;
     std::string compute_device_requirement_;
-    std::string compute_device_pci_;
     bool warmed_up_ = false;
     uint64_t warmup_ms_ = 0;
     std::map<std::string, std::unique_ptr<Entry>> entries_;
