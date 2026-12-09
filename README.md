@@ -637,10 +637,7 @@ step, and the audio encoder always computes a whole 8 s of chunks, with the
 padded ones masked out of the attention, and returns the tokens of the real
 ones. One compiled text model and one compiled encoder, whatever the window
 lengths. The backend itself gets the argmax it lacked and two shape rules
-(`cmake/PatchGgmlOpenvino.cmake`, edit 4), and the text model keeps its
-attention cache inside the compiled model instead of passing it through
-every step (the backend's stateful execution, limited to the text model's
-graph, edit 5). The placement rule is the same
+(`cmake/PatchGgmlOpenvino.cmake`, edit 4). The placement rule is the same
 as on CUDA: every node on the device, the token choice included, or the
 server does not start.
 

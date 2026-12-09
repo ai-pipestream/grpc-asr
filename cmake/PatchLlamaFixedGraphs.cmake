@@ -45,7 +45,7 @@
 # added to every chunk by broadcast instead of a REPEAT of a view of the
 # weight.
 #
-# The backend's side is edits 4 and 5 of cmake/PatchGgmlOpenvino.cmake.
+# The backend's side is edit 4 of cmake/PatchGgmlOpenvino.cmake.
 #
 # Applied in place like the other patches: idempotent, and a changed
 # upstream source stops the configure instead of building unpatched.

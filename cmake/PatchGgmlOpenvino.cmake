@@ -1,7 +1,7 @@
-# Five edits to ggml's OpenVINO backend, in the pinned whisper.cpp's ggml.
+# Four edits to ggml's OpenVINO backend, in the pinned whisper.cpp's ggml.
 # The first three are also kept as diffs for the backend's maintainers, with
-# write-ups, under docs/upstream/. Keep the two forms in step. The fourth and
-# fifth have no diff there yet.
+# write-ups, under docs/upstream/. Keep the two forms in step. The fourth has
+# no diff there yet.
 # Applied in place like the other patches: idempotent, and a changed upstream
 # source stops the configure instead of building unpatched.
 #
@@ -72,28 +72,6 @@
 #    - The embedding input of the one-input graph (token rows times a blend
 #      value, plus this input) is declared with two free dimensions: one
 #      value in a token step, a row per audio token in an audio step.
-#
-# 5. Stateful execution for a caption model's text graph (no diff under
-#    docs/upstream/ yet). Without it the backend hands the text model's
-#    attention cache to OpenVINO as inputs and outputs of every step, cut to
-#    the positions in use, so their size changes with every token. On the Arc
-#    B70 that ran, with every node on the card, and cost about 5 MiB of card
-#    memory per token that never came back (a test server took the card from
-#    4.4 GiB free to 0.3 GiB in a handful of captions) at 37 ms per token.
-#    The backend has a mode that keeps the cache inside the compiled model as
-#    state (GGML_OPENVINO_STATEFUL_EXECUTION, what llama.cpp's own notes use
-#    for an Intel GPU). Three things were in the way of using it here:
-#    - It is read from the environment when the backend first starts and
-#      applies to every graph of the process. Whisper, the audio models and
-#      the caption model's audio encoder are translated for the stateless
-#      ranks (the encoder's reshape fails at once in stateful mode). It now
-#      applies only to a graph with a position input, which is a text model.
-#    - The application asks for it with asr_ggml_openvino_set_stateful(1)
-#      before it creates the text model's backends; the environment variable
-#      still works.
-#    - A stateful model drops the leading size-1 dimension, and PAD, which
-#      llama.cpp's device sampler puts in front of the token choice, wrote
-#      its pads for four. They now follow the rank of the input.
 set(ggml_ov_directory "${whisper_SOURCE_DIR}/ggml/src/ggml-openvino")
 set(q5_0_marker "GGML_TYPE_Q5_0")
 
@@ -516,142 +494,4 @@ if(ggml_ov_done EQUAL -1)
 ]=]
     "embedding input shape")
   file(WRITE "${ggml_ov_directory}/ggml-decoder.cpp" "${ggml_ov_text}")
-endif()
-
-# --- 5. stateful execution for a caption model's text graph --------------------
-file(READ "${ggml_ov_directory}/openvino/op/pad.cpp" ggml_ov_text)
-string(FIND "${ggml_ov_text}" "a stateful model drops the leading size-1 dim, so the input" ggml_ov_done)
-if(ggml_ov_done EQUAL -1)
-  asr_ggml_ov_replace(
-    [=[
-
-    const std::vector<int64_t> pads_begin = {pads[6], pads[4], pads[2], pads[0]};
-    const std::vector<int64_t> pads_end = {pads[7], pads[5], pads[3], pads[1]};
-
-]=]
-    [=[
-
-    std::vector<int64_t> pads_begin = {pads[6], pads[4], pads[2], pads[0]};
-    std::vector<int64_t> pads_end = {pads[7], pads[5], pads[3], pads[1]};
-    // grpc-asr: a stateful model drops the leading size-1 dim, so the input
-    // has rank 3 there (as in argsort.cpp); the pads follow it
-    const auto input_rank = input.get_partial_shape().rank();
-    if (input_rank.is_static() && input_rank.get_length() < 4) {
-        const auto drop = 4 - input_rank.get_length();
-        pads_begin.erase(pads_begin.begin(), pads_begin.begin() + drop);
-        pads_end.erase(pads_end.begin(), pads_end.begin() + drop);
-    }
-
-]=]
-    "PAD at rank 3, part 1")
-  file(WRITE "${ggml_ov_directory}/openvino/op/pad.cpp" "${ggml_ov_text}")
-endif()
-
-file(READ "${ggml_ov_directory}/utils.cpp" ggml_ov_text)
-string(FIND "${ggml_ov_text}" "asr_has_inp_pos" ggml_ov_done)
-if(ggml_ov_done EQUAL -1)
-  asr_ggml_ov_replace(
-    [=[
-
-enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::shared_ptr<ov_runtime_context> & r_ctx) {
-]=]
-    [=[
-
-// grpc-asr: whether the graph has an LLM's position input (get_inp_pos_tensor
-// throws when there is none)
-static bool asr_has_inp_pos(ggml_cgraph * cgraph) {
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        const auto * op = cgraph->nodes[i];
-        for (int j = 0; j < GGML_MAX_SRC && op->src[j] != nullptr; ++j) {
-            if (GgmlOvDecoder::is_inp_pos(op->src[j], op)) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::shared_ptr<ov_runtime_context> & r_ctx) {
-]=]
-    "stateful per graph, part 1")
-  asr_ggml_ov_replace(
-    [=[    const bool cache_enabled = !model_is_splitted && !cache_disabled;
-    const bool stateful_recurrent = r_ctx->stateful && m_params.state_size >= 0;
-    const bool stateful_kv_only = r_ctx->stateful && !stateful_recurrent;
-    if (r_ctx->stateful &&
-        (m_params.n_seq > 1 || c_params.n_seq_active > 1 || m_params.n_rs_slots > 1 || m_params.has_rs_rollback)) {
-]=]
-    [=[    const bool cache_enabled = !model_is_splitted && !cache_disabled;
-    // grpc-asr: stateful execution is for a text model's graph, the one with a
-    // position input and a KV cache. Every other graph this process runs on
-    // the backend (Whisper, the audio models, a caption model's audio encoder)
-    // keeps the stateless translation, whose ranks it was written for.
-    const bool graph_stateful = r_ctx->stateful && asr_has_inp_pos(cgraph);
-    const bool stateful_recurrent = graph_stateful && m_params.state_size >= 0;
-    const bool stateful_kv_only = graph_stateful && !stateful_recurrent;
-    if (graph_stateful &&
-        (m_params.n_seq > 1 || c_params.n_seq_active > 1 || m_params.n_rs_slots > 1 || m_params.has_rs_rollback)) {
-]=]
-    "stateful per graph, part 2")
-  asr_ggml_ov_replace(
-    [=[            ggml_decoder = std::make_shared<GgmlOvDecoder>(cgraph, m_params, c_params, weight_names,
-                                                          is_static, r_ctx->stateful, model_is_splitted);
-            const std::string model_cache_dir = ggml_openvino_model_cache_dir();
-]=]
-    [=[            ggml_decoder = std::make_shared<GgmlOvDecoder>(cgraph, m_params, c_params, weight_names,
-                                                          is_static, graph_stateful, model_is_splitted);
-            const std::string model_cache_dir = ggml_openvino_model_cache_dir();
-]=]
-    "stateful per graph, part 3")
-  asr_ggml_ov_replace(
-    [=[                const uint64_t extra_cfg =
-                    ggml_openvino_model_cache_extra_cfg(r_ctx->stateful, stateful_recurrent);
-                model_fp =
-]=]
-    [=[                const uint64_t extra_cfg =
-                    ggml_openvino_model_cache_extra_cfg(graph_stateful, stateful_recurrent);
-                model_fp =
-]=]
-    "stateful per graph, part 4")
-  asr_ggml_ov_replace(
-    [=[                ggml_decoder = std::make_shared<GgmlOvDecoder>(cgraph, m_params, c_params, model_weights, is_static,
-                                                               r_ctx->stateful, model_is_splitted);
-                decoder_end_time = ggml_time_us();
-]=]
-    [=[                ggml_decoder = std::make_shared<GgmlOvDecoder>(cgraph, m_params, c_params, model_weights, is_static,
-                                                               graph_stateful, model_is_splitted);
-                decoder_end_time = ggml_time_us();
-]=]
-    "stateful per graph, part 5")
-  file(WRITE "${ggml_ov_directory}/utils.cpp" "${ggml_ov_text}")
-endif()
-
-file(READ "${ggml_ov_directory}/ggml-openvino.cpp" ggml_ov_text)
-string(FIND "${ggml_ov_text}" "asr_ggml_openvino_set_stateful" ggml_ov_done)
-if(ggml_ov_done EQUAL -1)
-  asr_ggml_ov_replace(
-    [=[
-
-static bool is_stateful_enabled() {
-    return ggml_openvino_getenv_int("GGML_OPENVINO_STATEFUL_EXECUTION") != 0;
-}
-]=]
-    [=[
-
-// grpc-asr (cmake/PatchGgmlOpenvino.cmake, edit 5): the application asks for
-// stateful execution itself, before it creates the text model's backends; the
-// environment is read once, when the backend first starts, which can be long
-// before a caption model is loaded.
-static std::atomic<bool> g_asr_stateful_requested{false};
-
-extern "C" void asr_ggml_openvino_set_stateful(int on) {
-    g_asr_stateful_requested.store(on != 0);
-}
-
-static bool is_stateful_enabled() {
-    return g_asr_stateful_requested.load() || ggml_openvino_getenv_int("GGML_OPENVINO_STATEFUL_EXECUTION") != 0;
-}
-]=]
-    "stateful switch, part 1")
-  file(WRITE "${ggml_ov_directory}/ggml-openvino.cpp" "${ggml_ov_text}")
 endif()

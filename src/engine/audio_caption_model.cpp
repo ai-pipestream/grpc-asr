@@ -22,10 +22,6 @@ typedef void (*asr_llama_placement_fn)(void* user, const char* stage, ggml_backe
 void asr_llama_set_placement_observer(asr_llama_placement_fn fn, void* user);
 void asr_llama_set_one_input_graph(int on);
 void asr_mtmd_set_fixed_audio_window(int on);
-#ifdef GRPC_ASR_OPENVINO_BUILD
-// cmake/PatchGgmlOpenvino.cmake, edit 5
-void asr_ggml_openvino_set_stateful(int on);
-#endif
 }
 
 namespace asr::engine {
@@ -112,18 +108,6 @@ AudioCaptionModel::AudioCaptionModel(std::string id, const std::string& model_pa
     try {
         asr_llama_set_one_input_graph(fixed_graphs_ ? 1 : 0);
         asr_mtmd_set_fixed_audio_window(fixed_graphs_ ? 1 : 0);
-#ifdef GRPC_ASR_OPENVINO_BUILD
-        // The text model keeps its attention cache inside the compiled model
-        // (the backend's stateful execution, limited by the patch to graphs
-        // with a position input). Without it the cache goes into and out of
-        // every step as tensors whose size changes with the position: on the
-        // Arc B70 that cost about 5 MiB of card memory per token, never
-        // returned, and 37 ms per token. Asked for before the context below
-        // creates its backends, which is when the backend reads it.
-        if (fixed_graphs_) {
-            asr_ggml_openvino_set_stateful(1);
-        }
-#endif
         // One device, every layer on it. An empty device list is llama.cpp's
         // word for "host memory only", which is what the cpu backend asks
         // for even in a build that carries a GPU backend.
