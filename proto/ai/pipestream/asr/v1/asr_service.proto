@@ -1147,6 +1147,8 @@ enum ComputeBackend {
   COMPUTE_BACKEND_CUDA = 2;
   // Intel OpenVINO inference backend.
   COMPUTE_BACKEND_OPENVINO = 3;
+  // Apple Metal GPU inference backend (Apple Silicon).
+  COMPUTE_BACKEND_METAL = 4;
 }
 
 // Build and capability facts for this server process.
@@ -1155,7 +1157,7 @@ message GetServiceInfoResponse {
   string version = 1;
   // whisper.cpp revision compiled into the binary.
   string whisper_version = 2;
-  // Active compute backend: "cuda", "openvino", or "cpu". The backend
+  // Active compute backend: "cuda", "openvino", "metal", or "cpu". The backend
   // is fixed at startup and never silently substituted. Raw companion; prefer
   // `backend_enum` when set.
   string backend = 3;

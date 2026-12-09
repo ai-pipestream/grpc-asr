@@ -96,7 +96,7 @@ class ModelPool {
     // Loaded model names, for GetServiceInfo.
     std::vector<std::string> model_names() const;
 
-    // The verified backend name: "cuda", "openvino", or "cpu".
+    // The verified backend name: "cuda", "openvino", "metal", or "cpu".
     const std::string& backend() const { return backend_; }
 
     // Where Whisper runs, for logs, as read back from ggml: "full graph on

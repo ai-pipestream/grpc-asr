@@ -140,6 +140,17 @@ struct CudaGgmlDevice {
 // would run on the CPU in each of those cases.
 CudaGgmlDevice find_cuda_ggml_device(int cuda_device);
 
+// The ggml device whisper.cpp runs on under GRPC_ASR_BACKEND=metal. The same
+// facts as for CUDA: the device, its index among all GPU-type ggml devices,
+// and ggml's names for it ("MTL0", "Apple M2").
+using MetalGgmlDevice = CudaGgmlDevice;
+
+// Finds device `metal_device` (GRPC_ASR_METAL_DEVICE, counted from 0) of
+// ggml's Metal backend. Throws std::invalid_argument when this build has no
+// Metal backend (anything but -DGRPC_ASR_METAL=ON on Apple Silicon), or when
+// Metal has no such device. whisper.cpp would run on the CPU in each case.
+MetalGgmlDevice find_metal_ggml_device(int metal_device);
+
 // True when ggml's OpenVINO backend can run whisper weights of this
 // whisper_model_ftype value. Q5_0, the usual whisper.cpp quantization, is
 // among them; Q2_K and Q3_K are not.

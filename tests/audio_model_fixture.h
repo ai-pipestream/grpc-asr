@@ -79,8 +79,13 @@ inline asr::engine::AudioModelDevice test_device() {
                 .label = "OpenVINO " + openvino_device,
                 .requirement = "GRPC_ASR_BACKEND=openvino"};
     }
-    throw std::runtime_error("FAIL: GRPC_ASR_TEST_AUDIO_DEVICE is cpu, cuda or openvino, not " +
-                             name);
+    if (name == "metal") {
+        return {.device = asr::engine::find_metal_ggml_device(0).device,
+                .label = "MTL0",
+                .requirement = "GRPC_ASR_BACKEND=metal"};
+    }
+    throw std::runtime_error(
+        "FAIL: GRPC_ASR_TEST_AUDIO_DEVICE is cpu, cuda, openvino or metal, not " + name);
 }
 
 // The same window scored twice gives the same scores: nothing carries over

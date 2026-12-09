@@ -16,7 +16,14 @@ inline void http_fixture_check(bool ok, const char* why) {
 inline bool send_bytes(int fd, const std::string& bytes) {
   size_t offset = 0;
   while (offset < bytes.size()) {
+#ifdef MSG_NOSIGNAL
     const auto sent = ::send(fd, bytes.data() + offset, bytes.size() - offset, MSG_NOSIGNAL);
+#else
+    // Darwin has no MSG_NOSIGNAL; the socket option does the same.
+    const int enabled = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+    const auto sent = ::send(fd, bytes.data() + offset, bytes.size() - offset, 0);
+#endif
     if (sent <= 0) return false;
     offset += sent;
   }

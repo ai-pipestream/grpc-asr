@@ -18,6 +18,10 @@ set(BUILD_SHARED_LIBS OFF)
 
 option(GRPC_ASR_WERROR "Treat warnings as errors for first-party targets" OFF)
 option(GRPC_ASR_CUDA "Build whisper.cpp with the CUDA (GGML) backend" OFF)
+option(GRPC_ASR_METAL "Build whisper.cpp with Apple Metal (native arm64 only)" OFF)
+if(GRPC_ASR_METAL AND (NOT APPLE OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$"))
+  message(FATAL_ERROR "GRPC_ASR_METAL requires a native Apple Silicon build")
+endif()
 option(GRPC_ASR_OPENVINO "Build whisper.cpp with ggml's OpenVINO backend and the OpenVINO encoder" OFF)
 set(GRPC_ASR_SANITIZE "" CACHE STRING "Comma list for -fsanitize on first-party targets")
 
@@ -41,14 +45,20 @@ include(FetchContent)
 
 option(GRPC_ASR_SYSTEM_GRPC "Use installed protobuf and gRPC" OFF)
 if(GRPC_ASR_SYSTEM_GRPC)
-  find_package(Protobuf REQUIRED)
+  # Homebrew's protobuf is only usable through its CMake package (it pulls
+  # abseil in); Ubuntu's apt protobuf ships no package and needs the module.
+  find_package(Protobuf CONFIG QUIET)
+  if(NOT Protobuf_FOUND)
+    find_package(Protobuf REQUIRED)
+  endif()
   find_package(gRPC CONFIG REQUIRED)
   add_executable(protoc ALIAS protobuf::protoc)
   add_executable(grpc_cpp_plugin ALIAS gRPC::grpc_cpp_plugin)
   add_library(grpc++ ALIAS gRPC::grpc++)
   add_library(grpc++_reflection ALIAS gRPC::grpc++_reflection)
-  set(protobuf_SOURCE_DIR "${Protobuf_INCLUDE_DIRS}/..")
-  set(ASR_PROTOBUF_INCLUDE "${Protobuf_INCLUDE_DIRS}")
+  get_target_property(ASR_PROTOBUF_INCLUDE protobuf::libprotobuf INTERFACE_INCLUDE_DIRECTORIES)
+  list(GET ASR_PROTOBUF_INCLUDE 0 ASR_PROTOBUF_INCLUDE)
+  set(protobuf_SOURCE_DIR "${ASR_PROTOBUF_INCLUDE}/..")
 else()
 set(gRPC_SSL_PROVIDER package CACHE STRING "" FORCE)
 set(gRPC_INSTALL OFF CACHE BOOL "" FORCE)
@@ -71,6 +81,8 @@ endif()
 # upstream demo surface, not this service.
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 set(GGML_CUDA ${GRPC_ASR_CUDA} CACHE BOOL "" FORCE)
+set(GGML_METAL ${GRPC_ASR_METAL} CACHE BOOL "" FORCE)
+set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "" FORCE)
 set(WHISPER_OPENVINO ${GRPC_ASR_OPENVINO} CACHE BOOL "" FORCE)
 set(GGML_OPENVINO ${GRPC_ASR_OPENVINO} CACHE BOOL "" FORCE)
 set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -195,13 +207,22 @@ target_link_libraries(asr_proto PUBLIC grpc++)
 # ---------------------------------------------------------------------------
 # First-party code
 # ---------------------------------------------------------------------------
+option(GRPC_ASR_NATIVE_DEMUX "Use seekable in-memory native FFmpeg demux" ${APPLE})
+if(GRPC_ASR_NATIVE_DEMUX)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(ASR_NATIVE_FFMPEG REQUIRED IMPORTED_TARGET
+    libavformat>=59 libavcodec>=59 libavutil>=57 libswresample>=4 libswscale>=6)
+  set(ASR_VIDEO_DEMUX src/media/video_demux_native.cpp)
+else()
+  set(ASR_VIDEO_DEMUX src/media/video_demux.cpp)
+endif()
 add_library(asr_core STATIC
   src/config.cpp
   src/metrics.cpp
   src/media/sniff.cpp
   src/media/audio_decoder.cpp
   src/media/audio_at_rate.cpp
-  src/media/video_demux.cpp
+  ${ASR_VIDEO_DEMUX}
   src/engine/model_pool.cpp
   src/engine/safetensors.cpp
   src/engine/torch_checkpoint.cpp
@@ -228,6 +249,9 @@ add_library(asr_core STATIC
   src/service/service_info_backend.cpp
   src/service/asr_service.cpp)
 target_include_directories(asr_core PUBLIC src)
+if(GRPC_ASR_NATIVE_DEMUX)
+  target_link_libraries(asr_core PRIVATE PkgConfig::ASR_NATIVE_FFMPEG)
+endif()
 target_include_directories(asr_core SYSTEM PRIVATE third_party/miniaudio)
 target_compile_definitions(asr_core PRIVATE GRPC_ASR_VERSION="${PROJECT_VERSION}")
 # parakeet: src/engine/placement.cpp installs the observer of the patched
@@ -286,8 +310,18 @@ if(BUILD_TESTING)
     asr-service-test)
   foreach(test_name IN LISTS GRPC_ASR_TESTS)
     string(REPLACE "-" "_" test_source "${test_name}")
+    if(GRPC_ASR_NATIVE_DEMUX AND test_name STREQUAL "video-demux-test")
+      set(test_source video_demux_native_test)
+    endif()
     add_executable(${test_name} "tests/${test_source}.cpp")
     target_link_libraries(${test_name} PRIVATE asr_core asr_flags)
+    if(GRPC_ASR_NATIVE_DEMUX AND test_name STREQUAL "video-demux-test")
+      target_link_libraries(${test_name} PRIVATE PkgConfig::ASR_NATIVE_FFMPEG)
+    endif()
+    if(GRPC_ASR_NATIVE_DEMUX AND test_name STREQUAL "asr-service-test")
+      target_compile_definitions(${test_name} PRIVATE GRPC_ASR_TEST_NATIVE_DEMUX=1)
+      target_link_libraries(${test_name} PRIVATE PkgConfig::ASR_NATIVE_FFMPEG)
+    endif()
     add_test(NAME ${test_name} COMMAND ${test_name})
   endforeach()
   # openvino-full-test writes a q5_0 copy of the test model with whisper.cpp's
@@ -343,10 +377,36 @@ if(BUILD_TESTING)
         ENVIRONMENT "${GRPC_ASR_MODEL_TEST_ENVIRONMENT};GRPC_ASR_TEST_AUDIO_DEVICE=cuda")
       list(APPEND GRPC_ASR_AUDIO_DEVICE_TESTS ${model_test}-cuda-test)
     endif()
+    if(GRPC_ASR_METAL)
+      add_test(NAME ${model_test}-metal-test COMMAND ${model_test}-test)
+      set_tests_properties(${model_test}-metal-test PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT ${GRPC_ASR_TEST_TIMEOUT} LABELS asr
+        ENVIRONMENT "${GRPC_ASR_MODEL_TEST_ENVIRONMENT};GRPC_ASR_TEST_AUDIO_DEVICE=metal")
+    endif()
   endforeach()
+  # A Metal build runs the engine and the whole service on the Metal device
+  # as well: the pool's warmup check fails either test when a Whisper node
+  # leaves the device, so they go red, not skipped, if GPU use stops.
+  if(GRPC_ASR_METAL)
+    add_test(NAME transcriber-metal-test COMMAND transcriber-test)
+    add_test(NAME asr-service-metal-test COMMAND asr-service-test)
+    set_tests_properties(transcriber-metal-test asr-service-metal-test PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT ${GRPC_ASR_TEST_TIMEOUT} LABELS asr
+      ENVIRONMENT "${GRPC_ASR_MODEL_TEST_ENVIRONMENT};GRPC_ASR_TEST_BACKEND=metal")
+  endif()
   # The catalogue test reads the download script to compare its pins.
   set_tests_properties(audio-model-catalog-test PROPERTIES ENVIRONMENT
     "GRPC_ASR_FETCH_AUDIO_MODELS_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/scripts/fetch-audio-models.sh")
+  if(GRPC_ASR_NATIVE_DEMUX)
+    add_test(NAME native-media-timeline-rpc-test COMMAND asr-service-test)
+    set_tests_properties(native-media-timeline-rpc-test PROPERTIES
+      TIMEOUT ${GRPC_ASR_TEST_TIMEOUT} LABELS asr SKIP_RETURN_CODE 77
+      ENVIRONMENT "${GRPC_ASR_MODEL_TEST_ENVIRONMENT};GRPC_ASR_TEST_BACKEND=cpu;GRPC_ASR_TEST_MEDIA_TIMELINE_ONLY=1")
+    if((GRPC_ASR_CUDA AND NOT GRPC_ASR_CUDA_DRIVER) OR
+       (GRPC_ASR_OPENVINO AND NOT GRPC_ASR_OPENVINO_RUNTIME))
+      set_tests_properties(native-media-timeline-rpc-test PROPERTIES DISABLED TRUE)
+    endif()
+  endif()
   # transcriber-test and asr-service-test pull in the ggml CUDA backend, so
   # they carry a load-time dependency on the driver library. video-demux-test
   # never references whisper symbols and links clean without it.

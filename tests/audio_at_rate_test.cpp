@@ -243,7 +243,7 @@ void verify_ffmpeg() {
     memfd_stream.append(mkv.data() + 4096, mkv.size() - 4096);
     memfd_stream.complete();
     {
-        AudioAtRate audio(memfd_stream.memfd(), tools, kWide, std::nullopt, {});
+        AudioAtRate audio(memfd_stream, tools, kWide, std::nullopt, {});
         const std::vector<float> both = read_all(audio);
         require(both.size() > 3 * kWide - 2400 && both.size() < 3 * kWide + 2400,
                 "three seconds through ffmpeg are about 144000 samples, got " +
@@ -253,11 +253,11 @@ void verify_ffmpeg() {
     }
     require(no_children_left(), "the memfd decode's child was reaped at the end of the audio");
     {
-        AudioAtRate left(memfd_stream.memfd(), tools, kWide, 0, {});
+        AudioAtRate left(memfd_stream, tools, kWide, 0, {});
         const std::vector<float> pcm = read_all(left);
         require(tone_power(pcm, 12000.0, kWide) > 1e-5 && tone_power(pcm, 2000.0, kWide) < 1e-8,
                 "channel 0 through ffmpeg holds its own tone only");
-        AudioAtRate right(memfd_stream.memfd(), tools, kWide, 1, {});
+        AudioAtRate right(memfd_stream, tools, kWide, 1, {});
         const std::vector<float> other = read_all(right);
         require(tone_power(other, 2000.0, kWide) > 1e-5 &&
                     tone_power(other, 12000.0, kWide) < 1e-8,
@@ -287,7 +287,7 @@ void verify_ffmpeg() {
 
     // A decode left part way is killed with its owner, not waited for.
     {
-        AudioAtRate audio(memfd_stream.memfd(), tools, kWide, std::nullopt, {});
+        AudioAtRate audio(memfd_stream, tools, kWide, std::nullopt, {});
         std::vector<float> buffer(1024);
         require(audio.read(buffer.data(), buffer.size()) > 0, "some audio");
     }
@@ -302,7 +302,7 @@ void verify_ffmpeg() {
         stream.switch_to_memfd();
         stream.append(garbage.data() + 4096, garbage.size() - 4096);
         stream.complete();
-        AudioAtRate audio(stream.memfd(), tools, kWide, std::nullopt, {});
+        AudioAtRate audio(stream, tools, kWide, std::nullopt, {});
         std::vector<float> buffer(1024);
         bool refused = false;
         try {

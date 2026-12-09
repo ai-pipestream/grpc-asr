@@ -169,6 +169,24 @@ ModelPool::ModelPool(const Config& config) : backend_(config.backend), warmed_up
         compute_device_label_ = cuda.name + " (" + cuda.description + ")";
         std::println("grpc-asr cuda: GRPC_ASR_CUDA_DEVICE={} is ggml device {} ({})",
                      config.cuda_device, cuda.name, cuda.description);
+    } else if (backend_ == "metal") {
+        if (!config.warmup) {
+            throw std::invalid_argument(
+                "GRPC_ASR_WARMUP=0 cannot be combined with GRPC_ASR_BACKEND=metal: the warmup "
+                "pass is where every Whisper graph is checked to run on the Metal device");
+        }
+        const MetalGgmlDevice metal = find_metal_ggml_device(config.metal_device);
+        required_device = metal.device;
+        requirement = "GRPC_ASR_BACKEND=metal";
+        device_label = "Metal device " + std::to_string(config.metal_device) + " (" + metal.name +
+                       ", " + metal.description + ")";
+        recorder_ = std::make_unique<PlacementRecorder>(metal.device);
+        cparams.use_gpu = true;
+        cparams.gpu_device = metal.gpu_index;
+        placement_ = "full graph on " + metal.name + " (" + metal.description + ")";
+        compute_device_label_ = metal.name + " (" + metal.description + ")";
+        std::println("grpc-asr metal: GRPC_ASR_METAL_DEVICE={} is ggml device {} ({})",
+                     config.metal_device, metal.name, metal.description);
     } else if (backend_ == "openvino") {
         if (!openvino_built()) {
             throw std::invalid_argument(

@@ -24,10 +24,10 @@ AudioAtRate::AudioAtRate(ByteStream& stream, const Tools& tools, uint32_t sample
     demux_->open_audio_from_pipe(stream, std::move(stop), std::nullopt, sample_rate);
 }
 
-AudioAtRate::AudioAtRate(int sealed_memfd, const Tools& tools, uint32_t sample_rate,
+AudioAtRate::AudioAtRate(ByteStream& completed, const Tools& tools, uint32_t sample_rate,
                          std::optional<uint32_t> channel, std::stop_token stop)
     : sample_rate_(sample_rate) {
-    demux_.emplace(sealed_memfd, tools.ffmpeg, tools.ffprobe, tools.inactivity);
+    demux_.emplace(completed, tools.ffmpeg, tools.ffprobe, tools.inactivity);
     demux_->open_audio(std::move(stop), channel, sample_rate);
 }
 

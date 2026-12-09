@@ -466,6 +466,22 @@ completion, keeping resident media memory strictly at one copy (`1x` upload
 size, never `2x`) while `ffprobe` and concurrent audio/keyframe `ffmpeg`
 children read `/dev/fd/3`.
 
+**In-process demux (macOS default).** macOS has no memfd, so the ffmpeg-child
+demux above cannot hold an upload there. `GRPC_ASR_NATIVE_DEMUX=ON` (the
+default on Apple, off elsewhere, buildable on Linux for its tests) replaces
+it with libavformat and libavcodec in process, behind the same `VideoDemux`
+interface: custom AVIO over the live `ByteStream` or over the completed
+upload, a bounded 16 x 4096-sample PCM queue for the live path, and no
+ffmpeg or ffprobe child. A completed upload stays in one heap buffer;
+`switch_to_memfd()` is a no-op off Linux. It decodes at the model rate or
+the wider rate an audio model asks for, selects a channel, skips a packet it
+cannot decode and counts libav's error lines into the same decode warnings
+the child demux reports, and refuses nested file or network opens. It also
+places audio and stills on the container's own timeline (a container that
+starts at 10 s gives times from 0) and enforces the duration cap from the
+last packet it can time when the container states no total; neither has
+been checked against the ffmpeg-child demux.
+
 **Stall-aware windowing.** PCM is decoded into rolling windows bounded by
 `GRPC_ASR_WINDOW_SECONDS` (or per-request `TranscribeOptions.window_seconds`,
 clamped into `[GRPC_ASR_MIN_WINDOW_SECONDS, GRPC_ASR_WINDOW_SECONDS]`). Once at

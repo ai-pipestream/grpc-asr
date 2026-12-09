@@ -69,6 +69,33 @@ void verify_cuda_device_lookup() {
     std::println("cuda devices: {}", present);
 }
 
+// The same for GRPC_ASR_BACKEND=metal: a build without ggml's Metal backend
+// (every Linux build) says so, and an Apple Silicon build refuses an index
+// past its last device.
+void verify_metal_device_lookup() {
+    ggml_backend_reg_t metal = ggml_backend_reg_by_name("MTL");
+    if (metal == nullptr) {
+        const std::string message = thrown_by([] { asr::engine::find_metal_ggml_device(0); });
+        require(message.contains("this build has no Metal backend"),
+                "a build without Metal says so: " + message);
+        return;
+    }
+    const int present = static_cast<int>(ggml_backend_reg_dev_count(metal));
+    for (const int missing : {present, present + 3, -1}) {
+        const std::string message =
+            thrown_by([missing] { asr::engine::find_metal_ggml_device(missing); });
+        require(message.contains("names no Metal device"),
+                "GRPC_ASR_METAL_DEVICE=" + std::to_string(missing) + " is refused: " + message);
+    }
+    for (int index = 0; index < present; index++) {
+        const asr::engine::MetalGgmlDevice found = asr::engine::find_metal_ggml_device(index);
+        require(found.device != nullptr && found.name.starts_with("MTL") &&
+                    !found.description.empty(),
+                "Metal device " + std::to_string(index) + " is found with its ggml names");
+    }
+    std::println("metal devices: {}", present);
+}
+
 // A graph with three compute nodes (MUL_MAT, ADD, GELU) and two layout-only
 // ones (RESHAPE, TRANSPOSE), scheduled on the CPU backend alone.
 void verify_graph_accounting() {
@@ -260,6 +287,41 @@ void verify_cuda_pool(const std::string& model) {
     std::println("cuda placement: {}", pool.placement());
 }
 
+// And a pool asked for a Metal device: every Whisper node runs there or the
+// pool does not start. A Metal build with no device is a failure, not a
+// skip: Apple Silicon always has one.
+void verify_metal_pool(const std::string& model) {
+    asr::Config config;
+    config.backend = "metal";
+    config.concurrency = 1;
+    config.models_dir = std::filesystem::path(model).parent_path();
+    config.models = {"tiny.en"};
+    ggml_backend_reg_t metal = ggml_backend_reg_by_name("MTL");
+    if (metal == nullptr) {
+        const std::string message = thrown_by([&] { asr::engine::ModelPool pool(config); });
+        require(message.contains("no Metal backend"),
+                "a build without Metal refuses GRPC_ASR_BACKEND=metal: " + message);
+        return;
+    }
+    const int present = static_cast<int>(ggml_backend_reg_dev_count(metal));
+    require(present > 0, "a Metal build sees a Metal device");
+    config.metal_device = present;
+    const std::string past_last = thrown_by([&] { asr::engine::ModelPool pool(config); });
+    require(past_last.contains("names no Metal device"),
+            "a Metal device past the last one fails startup instead of running on the CPU (" +
+                (past_last.empty() ? std::string("the pool started") : past_last) + ")");
+    config.metal_device = 0;
+    config.warmup = false;
+    require(thrown_by([&] { asr::engine::ModelPool pool(config); }).contains("GRPC_ASR_WARMUP=0"),
+            "the Metal placement check needs the warmup pass");
+    config.warmup = true;
+    asr::engine::ModelPool pool(config);
+    require(pool.placement().starts_with("full graph on MTL"),
+            "the placement names the device read back from ggml: " + pool.placement());
+    require(pool.off_device_nodes() == 0, "no Whisper node ran off the Metal device");
+    std::println("metal placement: {}", pool.placement());
+}
+
 }  // namespace
 
 int main() {
@@ -267,6 +329,7 @@ int main() {
         verify_graph_accounting();
         verify_ftypes();
         verify_cuda_device_lookup();
+        verify_metal_device_lookup();
         verify_parakeet_stages();
         const char* model = env_or_null("GRPC_ASR_TEST_MODEL");
         if (model == nullptr || slurp(model).empty()) {
@@ -274,6 +337,7 @@ int main() {
         }
         verify_whisper_stages(model);
         verify_cuda_pool(model);
+        verify_metal_pool(model);
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());
         return 1;
