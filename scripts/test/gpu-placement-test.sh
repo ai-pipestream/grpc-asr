@@ -196,7 +196,7 @@ boot_and_check() {
       [ -n "$line" ] || fail "boot $pass: audio model $model did not load on the OpenVINO GPU"
       echo "$line" | awk '
         {
-          counts = $0; sub(/.*compute nodes on the device: /, "", counts); sub(/;.*/, "", counts)
+          counts = $0; sub(/.*compute nodes on the device: /, "", counts); sub(/[;,].*/, "", counts)
           split(counts, frac, "/")
           if (frac[1] != frac[2] || frac[2] + 0 <= 0) { print "not fully on the device: " $0; exit 1 }
         }' || fail "boot $pass: audio model $model placement is not complete"
