@@ -408,8 +408,7 @@ model is not one of this service's own graphs:
   and is dropped when it is under one second.
 - `TranscriptComplete.audio_caption_summary`: model, caption count, audio
   described, the window and limit used, tokens written, captions cut short.
-- `AudioModelInfo.host_lookup_nodes`, `host_bytes` and `stand_in`: see
-  below.
+- `AudioModelInfo.host_bytes` and `stand_in`: see below.
 
 The model is Qwen3-Omni-30B-A3B-Captioner, a text model with an audio
 encoder in front, and llama.cpp is the runtime that runs such a model on
@@ -439,12 +438,21 @@ checks before every token.
 Placement is recorded by a two-line hook patched into llama.cpp at fetch
 time (`cmake/PatchLlamaPlacement.cmake`): after each graph the text model
 or the audio encoder computes, the scheduler's choice for every node is
-counted the way it is for Whisper. One kind of node is allowed off the
-device and counted on its own: llama.cpp keeps the token table in host
-memory and its lookups (`GET_ROWS`) run on the CPU backend. They move no
-arithmetic off the device, and no setting moves them onto it. Any other
-node off the device fails the warmup at startup, and one in a later request
-counts into `grpc_asr_audio_model_off_device_nodes_total`.
+counted the way it is for Whisper. Two things llama.cpp does in host memory
+by default are moved onto the device. It always keeps the input layer (the
+token table) in host memory, so each step's lookup (`GET_ROWS`) runs on the
+CPU backend and no setting changes that; the same patch file assigns the
+input layer to the device of layer 0, so the table and the lookup are on
+the device. And it reads the scores of the whole vocabulary back to choose
+the next token; here the context is created with a greedy sampler that
+llama.cpp appends to the graph as an argmax, with one output per step, so
+only the chosen token id crosses back (and the context reserves no score
+buffer for 512 outputs, which took 280 MiB off the working memory of the
+small model). A node off the device fails the warmup at startup, as does a
+token that was not chosen on the device, and a node off the device in a
+later request counts into `grpc_asr_audio_model_off_device_nodes_total`.
+`AudioModelInfo.host_bytes` reports what llama.cpp still holds in host
+memory for the model.
 
 ggml's OpenVINO backend does not run the audio encoder's graph: it reads a
 view of an input as a text model's dynamic sequence dimension (the

@@ -1332,9 +1332,7 @@ message AudioModelInfo {
   // Graph nodes that compute something in one warmup inference.
   uint32 compute_nodes = 6;
   // How many of those ran on `device`. Equal to compute_nodes on every
-  // server that started: a GPU backend refuses to start otherwise. The one
-  // exception is an audio caption model, where compute_nodes_on_device and
-  // host_lookup_nodes add up to compute_nodes.
+  // server that started: a GPU backend refuses to start otherwise.
   uint32 compute_nodes_on_device = 7;
   // SPDX identifier of the licence of the weights, e.g. "Apache-2.0".
   string license = 8;
@@ -1358,21 +1356,18 @@ message AudioModelInfo {
   // models that share the transcript's decoded audio, 48000 for CLAP,
   // which gets a decode of its own at that rate.
   uint32 sample_rate_hz = 15;
-  // Audio caption models only: compute nodes of the warmup that are token
-  // lookups in host memory. The text model's runtime (llama.cpp) keeps a
-  // model's token table in host memory and reads the rows for the tokens of
-  // a step there; every other node runs on `device`. Zero for every other
-  // model, and under the cpu backend.
-  uint32 host_lookup_nodes = 16;
-  // Audio caption models only: bytes the model holds in host memory beside
-  // weights_bytes (the token table). Zero for every other model.
-  uint64 host_bytes = 17;
+  // Audio caption models only: bytes the text model's runtime (llama.cpp)
+  // holds for the model in host memory beside weights_bytes and
+  // compute_bytes. The weights are not among them: the token table is on
+  // `device` with the rest. Zero for every other model, and under the cpu
+  // backend.
+  uint64 host_bytes = 16;
   // True for a small model kept to test and prove the runtime of its task
   // on a device the task's real model does not fit. What it writes is not
   // what the task promises: "qwen3-asr-0.6b", the stand-in of the caption
   // task, writes the words that are spoken instead of a description. Not
   // for production use.
-  bool stand_in = 18;
+  bool stand_in = 17;
 }
 
 // Frontend advertisement. Same shape in every ai-pipestream grpc service:

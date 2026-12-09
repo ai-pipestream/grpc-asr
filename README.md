@@ -607,16 +607,19 @@ the catalogue pins a conversion made by a third party with llama.cpp's
 converter (`presencesw/Qwen3-Omni-30B-A3B-Captioner-GGUF`), by revision and
 SHA-256 like every other pin.
 
-Placement follows the rule of the other models with one stated difference.
-llama.cpp keeps a text model's token table in host memory and looks tokens
-up there, so those lookups (a handful of nodes per step, no arithmetic) run
-on the CPU by design. The warmup at startup counts them separately and
-fails on any other node off the device; `AudioModelInfo.host_lookup_nodes`
-and the startup log report them, and `compute_nodes_on_device` plus
-`host_lookup_nodes` is `compute_nodes`:
+Placement follows the rule of the other models, with no exception. Left
+alone, llama.cpp keeps a text model's token table in host memory and looks
+each step's tokens up there, and it reads a score for every token of the
+vocabulary back to the host to choose the next one. This build does
+neither: the token table is loaded onto the device with the rest of the
+weights (a one-line patch at fetch time, `cmake/PatchLlamaPlacement.cmake`),
+and the next token is chosen by an argmax at the end of the step's graph, so
+a step sends one token id to the device and gets one back. The warmup at
+startup fails on any node off the device, and on a token chosen in host
+memory:
 
 ```text
-grpc-asr audio model loaded: qwen3-asr-0.6b (audio captions, a stand-in that writes what is spoken) on CPU; weights 966.2 MiB and working memory 760.8 MiB on the device, 0.0 MiB in host memory; compute nodes on the device: 4378/4378, token lookups on the host: 0
+grpc-asr audio model loaded: qwen3-asr-0.6b (audio captions, a stand-in that writes what is spoken) on CPU; weights 966.2 MiB and working memory 480.0 MiB on the device, 0.0 MiB in host memory; compute nodes on the device: 4390/4390
 ```
 
 **Backends.** `cuda` and `cpu` run a caption model. `openvino` does not:

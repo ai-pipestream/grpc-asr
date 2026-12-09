@@ -4006,9 +4006,8 @@ bool verify_audio_captions(const std::shared_ptr<grpc::Channel>& channel, asr::C
         require(described.device() == "CPU",
                 "the cpu backend's caption model is on the CPU: " + described.device());
         require(described.compute_nodes() > 0 &&
-                    described.compute_nodes_on_device() + described.host_lookup_nodes() ==
-                        described.compute_nodes(),
-                "every compute node is on the device or is a token lookup on the host");
+                    described.compute_nodes_on_device() == described.compute_nodes(),
+                "every compute node is on the device");
         require(described.weights_bytes() > 900'000'000 && described.compute_bytes() > 0,
                 "memory is reported");
         require(described.license() == "Apache-2.0" && !described.non_commercial() &&
@@ -4016,7 +4015,7 @@ bool verify_audio_captions(const std::shared_ptr<grpc::Channel>& channel, asr::C
                     described.weights_sha256() == pin->weights_sha256,
                 "licence, origin and hash are the pinned ones");
         if (with_events) {
-            require(!info.audio_models(0).stand_in() && info.audio_models(0).host_lookup_nodes() == 0,
+            require(!info.audio_models(0).stand_in() && info.audio_models(0).host_bytes() == 0,
                     "a model that is what it says is not marked as a stand-in");
         }
     }

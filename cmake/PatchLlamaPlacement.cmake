@@ -1,16 +1,24 @@
-# One edit to the pinned llama.cpp, needed to prove where the audio captioner
-# ran (the same receipt cmake/PatchWhisperPlacement.cmake takes from
-# whisper.cpp).
+# Two edits to the pinned llama.cpp, so that the audio captioner runs on the
+# device it was asked for, all of it, and can prove that (the same receipt
+# cmake/PatchWhisperPlacement.cmake takes from whisper.cpp).
 #
-# ggml's scheduler gives an op the selected device does not support to the
-# CPU backend without a word, and llama.cpp reports only how many layers it
-# was asked to offload. The scheduler's own choice is readable between a
-# graph's compute and the scheduler's next reset, inside llama.cpp, so the
-# two places that compute a graph hand (stage, scheduler, graph) to an
-# observer there: the text model's graph in llama_context::graph_compute
-# ("text") and the audio encoder's in libmtmd's clip.cpp ("audio").
-# src/engine/audio_caption_model.cpp installs the observer around each of
-# its inferences, under the lock that serializes them.
+# 1. The observer. ggml's scheduler gives an op the selected device does
+#    not support to the CPU backend without a word, and llama.cpp reports
+#    only how many layers it was asked to offload. The scheduler's own
+#    choice is readable between a graph's compute and the scheduler's next
+#    reset, inside llama.cpp, so the two places that compute a graph hand
+#    (stage, scheduler, graph) to an observer there: the text model's graph
+#    in llama_context::graph_compute ("text") and the audio encoder's in
+#    libmtmd's clip.cpp ("audio"). src/engine/audio_caption_model.cpp
+#    installs the observer around each of its inferences, under the lock
+#    that serializes them.
+#
+# 2. The token table. llama.cpp always keeps a model's input layer (the
+#    token table) in host memory, whatever was offloaded, so every step
+#    looks its tokens up on the CPU backend and sends the rows to the
+#    device. Here the input layer goes where layer 0 goes: with every layer
+#    on a device the table is on that device and the lookup runs there, and
+#    with no layer offloaded nothing changes.
 #
 # Applied in place like the other patches: idempotent, and a changed
 # upstream source stops the configure instead of building unpatched.
@@ -75,3 +83,8 @@ asr_llama_patch("${llama_SOURCE_DIR}/tools/mtmd/clip.cpp"
     // grpc-asr: the scheduler's node placement is gone after its next reset
     asr_llama_observe_graph("audio", ctx->sched.get(), gf);
 ]=])
+
+asr_llama_patch("${llama_SOURCE_DIR}/src/llama-model.cpp"
+  [=[    pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
+]=]
+  "    // ${llama_placement_marker} (cmake/PatchLlamaPlacement.cmake): the token\n    // table lives where layer 0 lives, so its lookups run there too\n    pimpl->dev_input = get_layer_buft_list(0);\n")

@@ -55,12 +55,13 @@ struct AudioCaptionLimits {
 // projection into the text model (llama.cpp calls that file the mmproj).
 // Like every model here, a requested device is used or the model does not
 // load: construction runs a warmup caption and fails unless every compute
-// node of the audio encoder ran on the device, and every node of the text
-// model except the token lookups. llama.cpp keeps a model's token table in
-// host memory and reads the rows for the tokens of a step from it there (a
-// gather of a few rows, GET_ROWS on the CPU backend); that is the one
-// stated exception, counted as host_lookup_nodes, and anything else off the
-// device is refused at startup and counted afterwards.
+// node of the audio encoder and of the text model ran on the device. That
+// includes the two things llama.cpp does in host memory when left alone:
+// the token table is loaded onto the device, so the lookup of a step's
+// tokens runs there (cmake/PatchLlamaPlacement.cmake), and the next token
+// is chosen there, by an argmax at the end of the step's graph, so one
+// token id comes back and not a score for every token of the vocabulary.
+// A node off the device is refused at startup and counted afterwards.
 //
 // Thread safe: one inference runs at a time.
 class AudioCaptionModel {
@@ -94,15 +95,13 @@ class AudioCaptionModel {
     // memory.
     uint64_t weights_bytes() const { return weights_bytes_; }
     uint64_t compute_bytes() const { return compute_bytes_; }
-    // Bytes of the model in host memory beside that (the token table).
+    // Bytes llama.cpp holds for the model in host memory beside that.
     uint64_t host_bytes() const { return host_bytes_; }
-    // The warmup caption: nodes that compute something, how many ran on the
-    // device, and how many were token lookups on the host.
+    // The warmup caption: nodes that compute something, and how many ran on
+    // the device.
     size_t compute_nodes() const { return compute_nodes_; }
     size_t compute_nodes_on_device() const { return on_device_nodes_; }
-    size_t host_lookup_nodes() const { return host_lookup_nodes_; }
-    // Compute nodes other than token lookups that ran off the device since
-    // startup.
+    // Compute nodes that ran off the device since startup.
     uint64_t off_device_nodes() const { return off_device_.load(); }
 
   private:
@@ -114,10 +113,9 @@ class AudioCaptionModel {
                         ggml_cgraph* graph);
     AudioCaption run(std::span<const float> pcm, uint32_t max_tokens,
                      const std::function<bool()>& stop, Seen* seen);
-    // The off-device nodes of `seen` that are not token lookups, as
-    // "<n> x <OP> on <backend>" joined by "; "; empty when there are none.
-    // `lookups` receives the token lookups.
-    std::string strays(const Seen& seen, size_t* lookups) const;
+    // The off-device nodes of `seen` as "<n> x <OP> on <backend>" joined by
+    // "; "; empty when there are none.
+    std::string strays(const Seen& seen) const;
     void account(const Seen& seen);
 
     std::string id_;
@@ -135,7 +133,6 @@ class AudioCaptionModel {
     uint64_t host_bytes_ = 0;
     size_t compute_nodes_ = 0;
     size_t on_device_nodes_ = 0;
-    size_t host_lookup_nodes_ = 0;
     std::atomic<uint64_t> off_device_{0};
     // Under the lock that serializes inferences (audio_caption_model.cpp).
     std::set<std::string> reported_;

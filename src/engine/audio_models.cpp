@@ -259,19 +259,13 @@ AudioModels::AudioModels(const Config& config, const ModelPool& pool) {
         loaded.model =
             std::make_unique<AudioCaptionModel>(id, files.weights, files.head, device, threads);
         const AudioCaptionModel& model = *loaded.model;
-        // "compute nodes on the device" counts the nodes that belong on the
-        // device, as it does for the other audio models, so a/a is a whole
-        // placement; llama.cpp's token lookups, which read the token table
-        // it keeps in host memory, are counted beside them.
         std::println("grpc-asr audio model loaded: {} (audio captions{}) on {}; weights {:.1f} "
                      "MiB and working memory {:.1f} MiB on the device, {:.1f} MiB in host "
-                     "memory; compute nodes on the device: {}/{}, token lookups on the host: {}",
+                     "memory; compute nodes on the device: {}/{}",
                      id, entry.stand_in ? ", a stand-in that writes what is spoken" : "",
                      model.device_label(), mebibytes(model.weights_bytes()),
                      mebibytes(model.compute_bytes()), mebibytes(model.host_bytes()),
-                     model.compute_nodes_on_device(),
-                     model.compute_nodes() - model.host_lookup_nodes(),
-                     model.host_lookup_nodes());
+                     model.compute_nodes_on_device(), model.compute_nodes());
         print_licence(entry);
         caption_models_.push_back(std::move(loaded));
     }
@@ -341,8 +335,7 @@ void AudioModels::describe(asrv1::GetServiceInfoResponse* response) const {
     }
     for (const auto& loaded : caption_models_) {
         // A caption model is not one graph of one size, so it describes
-        // itself: its window is the request's choice, and a few of its
-        // nodes are token lookups in host memory.
+        // itself: its window is the request's choice.
         const AudioModelCatalogEntry& catalog = *loaded.catalog;
         const AudioCaptionModel& model = *loaded.model;
         asrv1::AudioModelInfo* info = response->add_audio_models();
@@ -354,7 +347,6 @@ void AudioModels::describe(asrv1::GetServiceInfoResponse* response) const {
         info->set_host_bytes(model.host_bytes());
         info->set_compute_nodes(static_cast<uint32_t>(model.compute_nodes()));
         info->set_compute_nodes_on_device(static_cast<uint32_t>(model.compute_nodes_on_device()));
-        info->set_host_lookup_nodes(static_cast<uint32_t>(model.host_lookup_nodes()));
         info->set_license(std::string(catalog.license));
         info->set_non_commercial(catalog.non_commercial);
         info->set_source_url(catalog.source_url());

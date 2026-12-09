@@ -13,7 +13,8 @@
 //
 // The device is named by GRPC_ASR_TEST_AUDIO_DEVICE as in
 // audio-event-model-test. The test fails when the device cannot be opened,
-// or when a compute node other than a token lookup runs anywhere else.
+// or when a compute node runs anywhere else, the lookup of a step's tokens
+// and the choice of the next token included.
 // On the OpenVINO backend the model is refused at startup (ggml's OpenVINO
 // backend does not run the audio encoder's graph), and the test checks the
 // refusal instead.
@@ -81,25 +82,21 @@ void verify_model(const std::string& models_dir, const std::vector<float>& jfk) 
     AudioCaptionModel model(kId, model_path, projector_path, device, 4);
     std::println("audio-caption-model-test: {} on {}: weights {:.1f} MiB and working memory "
                  "{:.1f} MiB on the device, {:.1f} MiB in host memory; warmup {} compute nodes, "
-                 "{} on the device, {} token lookups on the host",
+                 "{} on the device",
                  kId, model.device_label(), model.weights_bytes() / 1048576.0,
                  model.compute_bytes() / 1048576.0, model.host_bytes() / 1048576.0,
-                 model.compute_nodes(), model.compute_nodes_on_device(),
-                 model.host_lookup_nodes());
+                 model.compute_nodes(), model.compute_nodes_on_device());
     require(model.sample_rate() == 16000, "the model hears 16 kHz");
     require(model.compute_nodes() > 100, "the warmup computed the model's graphs");
-    require(model.compute_nodes_on_device() + model.host_lookup_nodes() == model.compute_nodes(),
-            "every compute node is on the device or a token lookup");
+    require(model.compute_nodes_on_device() == model.compute_nodes(),
+            "every compute node is on the device, token lookups and the token choice included");
     if (device.device == nullptr) {
-        require(model.host_lookup_nodes() == 0 && model.host_bytes() == 0,
-                "on the cpu backend the host is the device");
+        require(model.host_bytes() == 0, "on the cpu backend the host is the device");
     } else {
-        // One lookup per text graph; nothing else may be on the host.
-        require(model.host_lookup_nodes() > 0 &&
-                    model.host_lookup_nodes() * 20 < model.compute_nodes(),
-                "the token lookups are a few nodes");
-        require(model.weights_bytes() > model.host_bytes(),
-                "the weights are on the device, not in host memory");
+        // The token table is a sixth of this model; none of the weights
+        // may stay in host memory.
+        require(model.host_bytes() * 20 < model.weights_bytes(),
+                "the weights are on the device, the token table too, not in host memory");
     }
 
     // The 11 s recording: the words that are spoken.
@@ -186,7 +183,7 @@ void verify_model(const std::string& models_dir, const std::vector<float>& jfk) 
             "windows of other lengths do not grow the process");
 
     require(model.off_device_nodes() == 0,
-            "no compute node other than a token lookup left the device: " +
+            "no compute node left the device: " +
                 std::to_string(model.off_device_nodes()));
 }
 

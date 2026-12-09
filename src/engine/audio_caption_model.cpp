@@ -33,9 +33,6 @@ std::mutex g_inference;
 // Tokens the text model takes in one step of a prompt.
 constexpr uint32_t kStepTokens = 512;
 
-// The token lookup llama.cpp runs beside the token table in host memory.
-constexpr std::string_view kLookupOp = "GET_ROWS";
-
 void quiet_log(enum ggml_log_level level, const char* text, void* /*user*/) {
     if (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN) {
         std::fputs(text, stderr);
@@ -80,11 +77,6 @@ void drop_unfinished_utf8(std::string& text) {
     if (expected != continuation && lead >= 0xC0U) {
         text.resize(start - 1);
     }
-}
-
-bool is_lookup(const std::string& op_on_backend) {
-    return op_on_backend.starts_with(kLookupOp) &&
-           op_on_backend.substr(kLookupOp.size()).starts_with(" on CPU");
 }
 
 }  // namespace
@@ -144,6 +136,16 @@ AudioCaptionModel::AudioCaptionModel(std::string id, const std::string& model_pa
         context_params.offload_kqv = true;
         context_params.op_offload = true;
         context_params.no_perf = true;
+        // The next token is chosen where the text model ran: greedy is one
+        // argmax at the end of the step's graph, and one token id comes
+        // back instead of a score for every token of the vocabulary.
+        sampler_ = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(sampler_, llama_sampler_init_greedy());
+        llama_sampler_seq_config choose_on_device{.seq_id = 0, .sampler = sampler_};
+        context_params.samplers = &choose_on_device;
+        context_params.n_samplers = 1;
+        // One step asks for one token, the last of the step.
+        context_params.n_outputs_max = 1;
         context_ = llama_init_from_model(model_, context_params);
         if (context_ == nullptr) {
             throw std::runtime_error(device_.requirement + ": " + what +
@@ -175,9 +177,6 @@ AudioCaptionModel::AudioCaptionModel(std::string id, const std::string& model_pa
         }
         sample_rate_ = static_cast<size_t>(rate);
 
-        sampler_ = llama_sampler_chain_init(llama_sampler_chain_default_params());
-        llama_sampler_chain_add(sampler_, llama_sampler_init_greedy());
-
         // Where the bytes are. llama.cpp accounts per buffer type; the
         // device's own is the device, everything else is host memory.
         ggml_backend_buffer_type_t device_buffers =
@@ -208,18 +207,15 @@ AudioCaptionModel::AudioCaptionModel(std::string id, const std::string& model_pa
         }
         Seen warmup;
         run(tone, 4, {}, &warmup);
-        size_t lookups = 0;
-        const std::string stray = strays(warmup, &lookups);
+        const std::string stray = strays(warmup);
         compute_nodes_ = warmup.audio.compute_nodes + warmup.text.compute_nodes;
         on_device_nodes_ = warmup.audio.on_device + warmup.text.on_device;
-        host_lookup_nodes_ = lookups;
         if (warmup.audio.graphs == 0 || warmup.text.graphs == 0 || !stray.empty()) {
             throw std::runtime_error(
                 device_.requirement + ": " + what + " does not run completely on " + device_.label +
                 ": " + (stray.empty() ? std::string("a graph was never computed") : stray) +
                 " (compute nodes on the device: " + std::to_string(on_device_nodes_) + "/" +
-                std::to_string(compute_nodes_) + ", token lookups on the host: " +
-                std::to_string(lookups) + ")");
+                std::to_string(compute_nodes_) + ")");
         }
     } catch (...) {
         if (sampler_ != nullptr) {
@@ -257,29 +253,22 @@ void AudioCaptionModel::observe(void* user, const char* stage, ggml_backend_sche
     record_graph_placement(placement, self->required_device_, sched, graph);
 }
 
-std::string AudioCaptionModel::strays(const Seen& seen, size_t* lookups) const {
+std::string AudioCaptionModel::strays(const Seen& seen) const {
     std::string out;
-    const auto add = [&](std::string_view stage, const StagePlacement& placement, bool text) {
+    const auto add = [&](std::string_view stage, const StagePlacement& placement) {
         for (const auto& [op_on_backend, count] : placement.elsewhere) {
-            if (text && is_lookup(op_on_backend)) {
-                *lookups += count;
-                continue;
-            }
             out += (out.empty() ? "" : "; ") + std::to_string(count) + " x " + op_on_backend +
                    " (" + std::string(stage) + ")";
         }
     };
-    add("audio encoder", seen.audio, false);
-    add("text model", seen.text, true);
+    add("audio encoder", seen.audio);
+    add("text model", seen.text);
     return out;
 }
 
 void AudioCaptionModel::account(const Seen& seen) {
-    const auto add = [&](const StagePlacement& placement, bool text) {
+    const auto add = [&](const StagePlacement& placement) {
         for (const auto& [op_on_backend, count] : placement.elsewhere) {
-            if (text && is_lookup(op_on_backend)) {
-                continue;
-            }
             off_device_ += count;
             metrics_add_audio_model_off_device_nodes(count);
             if (reported_.insert(op_on_backend).second) {
@@ -290,8 +279,8 @@ void AudioCaptionModel::account(const Seen& seen) {
             }
         }
     };
-    add(seen.audio, false);
-    add(seen.text, true);
+    add(seen.audio);
+    add(seen.text);
 }
 
 AudioCaption AudioCaptionModel::caption(std::span<const float> pcm, uint32_t max_tokens,
@@ -376,6 +365,13 @@ AudioCaption AudioCaptionModel::run(std::span<const float> pcm, uint32_t max_tok
         if (stop && stop()) {
             result.stopped = true;
             break;
+        }
+        // llama.cpp falls back to choosing from the scores in host memory,
+        // without a word, when the device cannot run the argmax.
+        if (llama_get_sampled_token_ith(context_, -1) == LLAMA_TOKEN_NULL) {
+            throw std::runtime_error(device_.requirement + ": " + what +
+                                     " did not choose its next token on " + device_.label +
+                                     "; nothing is chosen in host memory instead");
         }
         llama_token token = llama_sampler_sample(sampler_, context_, -1);
         if (llama_vocab_is_eog(vocab, token)) {
