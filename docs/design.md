@@ -497,6 +497,27 @@ backend's side is edit 4 of `cmake/PatchGgmlOpenvino.cmake`. The result is
 one compiled text model and one compiled audio encoder for the life of the
 process, each with its weights on the device once.
 
+Two more things came from the first server runs on the Arc B70, and are
+edit 5 of the same patch, set by `AudioCaptionModel` through
+`asr_ggml_openvino_set_text_model` before it creates the context:
+
+- The backend passes the text model's attention cache to every step cut to
+  the positions in use. On the card that cost 169 MiB of memory per 11 s
+  caption that never came back. The cache now goes in at its full size and
+  the step's part of it is not written back through remote tensors; the
+  server's card memory is then flat over captions of every length.
+- A request with several caption windows has Whisper and the caption model
+  at work at the same moment (captions are written on a worker thread while
+  Whisper decodes on). Two graph runs inside OpenVINO's GPU plugin at once
+  stopped for good in the Intel driver. In a process with a caption model
+  the backend runs one graph at a time. Whisper's requests no longer overlap
+  on the device there; a server without a caption model is unchanged.
+  `openvino-full-test` runs the two together under a time limit.
+
+The backend's stateful execution, which keeps the cache inside the compiled
+model, would avoid passing it at all. It was tried and reverted: on the B70
+it took card memory at about 2.6 GiB per second during the first caption.
+
 One more copy to the host was found on the way and removed on every
 backend: with the token chosen on the device, llama.cpp still copied the
 row of scores the choice was made from to host memory in every step.

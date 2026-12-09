@@ -14,6 +14,13 @@ for the embedding input of grpc-asr's one-input graph). It is described in
 `cmake/PatchGgmlOpenvino.cmake`, edit 4, and in `docs/design.md`. The ARGMAX
 part stands on its own and would be the piece to send.
 
+A fifth edit, also without a patch here, is a switch for a process that runs
+a text model beside other graphs on an Intel GPU: the attention cache at its
+full size with no remote outputs, and one graph run at a time. The two
+faults behind it (card memory that grows with every step, and two infer
+calls that never return) are worth reporting upstream with a reproduction
+on stock llama.cpp, which has not been made yet.
+
 | Patch | Note | What it does |
 |---|---|---|
 | `ggml-openvino-q5_0.patch` | `ggml-openvino-q5_0.md` | Runs Q5_0 weights on the device |

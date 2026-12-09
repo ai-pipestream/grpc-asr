@@ -1,7 +1,7 @@
-# Four edits to ggml's OpenVINO backend, in the pinned whisper.cpp's ggml.
+# Five edits to ggml's OpenVINO backend, in the pinned whisper.cpp's ggml.
 # The first three are also kept as diffs for the backend's maintainers, with
-# write-ups, under docs/upstream/. Keep the two forms in step. The fourth has
-# no diff there yet.
+# write-ups, under docs/upstream/. Keep the two forms in step. The fourth and
+# fifth have no diff there yet.
 # Applied in place like the other patches: idempotent, and a changed upstream
 # source stops the configure instead of building unpatched.
 #
@@ -72,6 +72,39 @@
 #    - The embedding input of the one-input graph (token rows times a blend
 #      value, plus this input) is declared with two free dimensions: one
 #      value in a token step, a row per audio token in an audio step.
+#
+# 5. What a text model needs beside the process's other graphs on an Intel
+#    GPU (no diff under docs/upstream/ yet). asr_ggml_openvino_set_text_model
+#    is a switch the application sets before it creates a text model, for the
+#    life of the process. Measured on the Arc B70 with OpenVINO 2026.4.1,
+#    tiny.en and the small caption model in one server:
+#    - The backend hands the text model's attention cache (on a GPU, remote
+#      tensors on the card) to every step cut to the positions in use, and
+#      has the step write its part back through remote tensors. The server's
+#      card memory then rose by 169.1 MiB per 11 s caption, the same clip or
+#      not, and never came back; a handful of captions took the card from
+#      4.4 GiB free to 0.3. With the cache at its full size and the outputs
+#      not remote (the backend's GGML_OPENVINO_DISABLE_KV_SLICE and
+#      GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS, which it reads from the
+#      environment once) it is flat: 2,321 MiB at startup, 2,370 MiB after 24
+#      captions of 12 lengths, at 36 to 39 tokens per second against 25 to
+#      31. The full-size cache alone is worse (3.7 GiB at startup), the
+#      outputs alone change nothing. The switch does what the two variables
+#      do together. Whisper's cache tensors are not of the kind either rule
+#      touches (the cut needs a layer number in the tensor's name, the remote
+#      outputs a buffer on the card, which only llama.cpp's cache gets).
+#    - A text step and a Whisper step inside the GPU plugin at the same time
+#      stopped for good, both in ov::InferRequest::infer inside the Intel
+#      OpenCL driver (one spinning on sched_yield, one in pthread_cond_wait),
+#      with gigabytes of the card free. A request with more than one caption
+#      window does that: its captions are written on a worker thread while
+#      Whisper decodes on. With the switch set, graph runs of the whole
+#      process go one at a time.
+#    The backend's stateful execution (the cache inside the compiled model)
+#    was tried first, in commit 2de1b8d, and reverted: correct on OpenVINO's
+#    CPU device, on the B70 it took card memory at about 2.6 GiB per second
+#    during the first caption. The edit takes a tree patched by that commit
+#    back to the text before it.
 set(ggml_ov_directory "${whisper_SOURCE_DIR}/ggml/src/ggml-openvino")
 set(q5_0_marker "GGML_TYPE_Q5_0")
 
@@ -494,4 +527,254 @@ if(ggml_ov_done EQUAL -1)
 ]=]
     "embedding input shape")
   file(WRITE "${ggml_ov_directory}/ggml-decoder.cpp" "${ggml_ov_text}")
+endif()
+
+# --- 5. a text model beside the process's other graphs --------------------------
+# Commit 2de1b8d patched the backend for stateful execution (reverted: it
+# takes card memory without end on the Arc B70). A tree that carries those
+# edits is taken back to the text before them first.
+file(READ "${ggml_ov_directory}/openvino/op/pad.cpp" ggml_ov_text)
+string(FIND "${ggml_ov_text}" "a stateful model drops the leading size-1 dim, so the input" ggml_ov_stateful)
+if(NOT ggml_ov_stateful EQUAL -1)
+  asr_ggml_ov_replace(
+    [=[
+
+    std::vector<int64_t> pads_begin = {pads[6], pads[4], pads[2], pads[0]};
+    std::vector<int64_t> pads_end = {pads[7], pads[5], pads[3], pads[1]};
+    // grpc-asr: a stateful model drops the leading size-1 dim, so the input
+    // has rank 3 there (as in argsort.cpp); the pads follow it
+    const auto input_rank = input.get_partial_shape().rank();
+    if (input_rank.is_static() && input_rank.get_length() < 4) {
+        const auto drop = 4 - input_rank.get_length();
+        pads_begin.erase(pads_begin.begin(), pads_begin.begin() + drop);
+        pads_end.erase(pads_end.begin(), pads_end.begin() + drop);
+    }
+
+]=]
+    [=[
+
+    const std::vector<int64_t> pads_begin = {pads[6], pads[4], pads[2], pads[0]};
+    const std::vector<int64_t> pads_end = {pads[7], pads[5], pads[3], pads[1]};
+
+]=]
+    "stateful edit taken back, openvino/op/pad.cpp part 1")
+  file(WRITE "${ggml_ov_directory}/openvino/op/pad.cpp" "${ggml_ov_text}")
+endif()
+
+file(READ "${ggml_ov_directory}/utils.cpp" ggml_ov_text)
+string(FIND "${ggml_ov_text}" "asr_has_inp_pos" ggml_ov_stateful)
+if(NOT ggml_ov_stateful EQUAL -1)
+  asr_ggml_ov_replace(
+    [=[
+
+// grpc-asr: whether the graph has an LLM's position input (get_inp_pos_tensor
+// throws when there is none)
+static bool asr_has_inp_pos(ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const auto * op = cgraph->nodes[i];
+        for (int j = 0; j < GGML_MAX_SRC && op->src[j] != nullptr; ++j) {
+            if (GgmlOvDecoder::is_inp_pos(op->src[j], op)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::shared_ptr<ov_runtime_context> & r_ctx) {
+]=]
+    [=[
+
+enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::shared_ptr<ov_runtime_context> & r_ctx) {
+]=]
+    "stateful edit taken back, utils.cpp part 1")
+  asr_ggml_ov_replace(
+    [=[    const bool cache_enabled = !model_is_splitted && !cache_disabled;
+    // grpc-asr: stateful execution is for a text model's graph, the one with a
+    // position input and a KV cache. Every other graph this process runs on
+    // the backend (Whisper, the audio models, a caption model's audio encoder)
+    // keeps the stateless translation, whose ranks it was written for.
+    const bool graph_stateful = r_ctx->stateful && asr_has_inp_pos(cgraph);
+    const bool stateful_recurrent = graph_stateful && m_params.state_size >= 0;
+    const bool stateful_kv_only = graph_stateful && !stateful_recurrent;
+    if (graph_stateful &&
+        (m_params.n_seq > 1 || c_params.n_seq_active > 1 || m_params.n_rs_slots > 1 || m_params.has_rs_rollback)) {
+]=]
+    [=[    const bool cache_enabled = !model_is_splitted && !cache_disabled;
+    const bool stateful_recurrent = r_ctx->stateful && m_params.state_size >= 0;
+    const bool stateful_kv_only = r_ctx->stateful && !stateful_recurrent;
+    if (r_ctx->stateful &&
+        (m_params.n_seq > 1 || c_params.n_seq_active > 1 || m_params.n_rs_slots > 1 || m_params.has_rs_rollback)) {
+]=]
+    "stateful edit taken back, utils.cpp part 2")
+  asr_ggml_ov_replace(
+    [=[            ggml_decoder = std::make_shared<GgmlOvDecoder>(cgraph, m_params, c_params, weight_names,
+                                                          is_static, graph_stateful, model_is_splitted);
+            const std::string model_cache_dir = ggml_openvino_model_cache_dir();
+]=]
+    [=[            ggml_decoder = std::make_shared<GgmlOvDecoder>(cgraph, m_params, c_params, weight_names,
+                                                          is_static, r_ctx->stateful, model_is_splitted);
+            const std::string model_cache_dir = ggml_openvino_model_cache_dir();
+]=]
+    "stateful edit taken back, utils.cpp part 3")
+  asr_ggml_ov_replace(
+    [=[                const uint64_t extra_cfg =
+                    ggml_openvino_model_cache_extra_cfg(graph_stateful, stateful_recurrent);
+                model_fp =
+]=]
+    [=[                const uint64_t extra_cfg =
+                    ggml_openvino_model_cache_extra_cfg(r_ctx->stateful, stateful_recurrent);
+                model_fp =
+]=]
+    "stateful edit taken back, utils.cpp part 4")
+  asr_ggml_ov_replace(
+    [=[                ggml_decoder = std::make_shared<GgmlOvDecoder>(cgraph, m_params, c_params, model_weights, is_static,
+                                                               graph_stateful, model_is_splitted);
+                decoder_end_time = ggml_time_us();
+]=]
+    [=[                ggml_decoder = std::make_shared<GgmlOvDecoder>(cgraph, m_params, c_params, model_weights, is_static,
+                                                               r_ctx->stateful, model_is_splitted);
+                decoder_end_time = ggml_time_us();
+]=]
+    "stateful edit taken back, utils.cpp part 5")
+  file(WRITE "${ggml_ov_directory}/utils.cpp" "${ggml_ov_text}")
+endif()
+
+file(READ "${ggml_ov_directory}/ggml-openvino.cpp" ggml_ov_text)
+string(FIND "${ggml_ov_text}" "asr_ggml_openvino_set_stateful" ggml_ov_stateful)
+if(NOT ggml_ov_stateful EQUAL -1)
+  asr_ggml_ov_replace(
+    [=[
+
+// grpc-asr (cmake/PatchGgmlOpenvino.cmake, edit 5): the application asks for
+// stateful execution itself, before it creates the text model's backends; the
+// environment is read once, when the backend first starts, which can be long
+// before a caption model is loaded.
+static std::atomic<bool> g_asr_stateful_requested{false};
+
+extern "C" void asr_ggml_openvino_set_stateful(int on) {
+    g_asr_stateful_requested.store(on != 0);
+}
+
+static bool is_stateful_enabled() {
+    return g_asr_stateful_requested.load() || ggml_openvino_getenv_int("GGML_OPENVINO_STATEFUL_EXECUTION") != 0;
+}
+]=]
+    [=[
+
+static bool is_stateful_enabled() {
+    return ggml_openvino_getenv_int("GGML_OPENVINO_STATEFUL_EXECUTION") != 0;
+}
+]=]
+    "stateful edit taken back, ggml-openvino.cpp part 1")
+  file(WRITE "${ggml_ov_directory}/ggml-openvino.cpp" "${ggml_ov_text}")
+endif()
+
+file(READ "${ggml_ov_directory}/ggml-openvino-extra.h" ggml_ov_text)
+string(FIND "${ggml_ov_text}" "asr_ggml_openvino_text_model" ggml_ov_done)
+if(ggml_ov_done EQUAL -1)
+  asr_ggml_ov_replace(
+    [=[
+
+// Largest single memory object the device can allocate, SIZE_MAX when there is no known limit
+]=]
+    [=[
+
+// grpc-asr (cmake/PatchGgmlOpenvino.cmake, edit 5): set by the application
+// while it runs a text model (llama.cpp) on the backend beside its other
+// graphs. See asr_ggml_openvino_set_text_model in ggml-openvino-extra.cpp.
+bool asr_ggml_openvino_text_model();
+
+// Largest single memory object the device can allocate, SIZE_MAX when there is no known limit
+]=]
+    "text model switch, declaration, part 1")
+  file(WRITE "${ggml_ov_directory}/ggml-openvino-extra.h" "${ggml_ov_text}")
+endif()
+
+file(READ "${ggml_ov_directory}/ggml-openvino-extra.cpp" ggml_ov_text)
+string(FIND "${ggml_ov_text}" "asr_ggml_openvino_set_text_model" ggml_ov_done)
+if(ggml_ov_done EQUAL -1)
+  asr_ggml_ov_replace(
+    [=[#include <algorithm>
+#include <cstdlib>
+]=]
+    [=[#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+]=]
+    "text model switch, part 1")
+  asr_ggml_ov_replace(
+    [=[    return ggml_openvino_get_device_config().is_npu;
+}
+]=]
+    [=[    return ggml_openvino_get_device_config().is_npu;
+}
+
+// grpc-asr (cmake/PatchGgmlOpenvino.cmake, edit 5). With a text model in the
+// process, on the Arc B70 (OpenVINO 2026.4.1):
+// - its KV tensors, handed to every step cut to the positions in use, cost
+//   169 MiB of card memory per 11 s caption that never came back; at their
+//   full size, with the outputs not written through remote tensors, the
+//   server's card memory is flat (GGML_OPENVINO_DISABLE_KV_SLICE and
+//   GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS, which the backend reads from the
+//   environment; either one alone is not enough);
+// - a text step and a Whisper step inside the GPU plugin at the same time
+//   stopped for good in the Intel OpenCL driver, so graph runs go one at a
+//   time.
+// Both are asked for by the application, for the process, before the text
+// model is created. Neither changes a graph without llama.cpp's KV tensors.
+static std::atomic<bool> g_asr_text_model{false};
+
+extern "C" void asr_ggml_openvino_set_text_model(int on) {
+    g_asr_text_model.store(on != 0);
+}
+
+bool asr_ggml_openvino_text_model() {
+    return g_asr_text_model.load();
+}
+]=]
+    "text model switch, part 2")
+  file(WRITE "${ggml_ov_directory}/ggml-openvino-extra.cpp" "${ggml_ov_text}")
+endif()
+
+file(READ "${ggml_ov_directory}/utils.cpp" ggml_ov_text)
+string(FIND "${ggml_ov_text}" "asr_ggml_openvino_text_model" ggml_ov_done)
+if(ggml_ov_done EQUAL -1)
+  asr_ggml_ov_replace(
+    [=[    static const bool kv_slice_disabled = ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_KV_SLICE");
+    if (kv_slice_disabled) {
+        return std::nullopt;
+]=]
+    [=[    static const bool kv_slice_disabled = ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_KV_SLICE");
+    if (kv_slice_disabled || asr_ggml_openvino_text_model()) {
+        return std::nullopt;
+]=]
+    "text model rules, part 1")
+  asr_ggml_ov_replace(
+    [=[    // The sliced path above covers eligible KV outputs. This also covers recurrent state and full-size KV fallbacks.
+    if (!ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS") && !ggml_decoder->is_static() &&
+        !ggml_decoder->is_splited_model() && ggml_openvino_buffer_is_remote(ggml_tensor) &&
+]=]
+    [=[    // The sliced path above covers eligible KV outputs. This also covers recurrent state and full-size KV fallbacks.
+    if (!ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS") && !asr_ggml_openvino_text_model() &&
+        !ggml_decoder->is_static() &&
+        !ggml_decoder->is_splited_model() && ggml_openvino_buffer_is_remote(ggml_tensor) &&
+]=]
+    "text model rules, part 2")
+  asr_ggml_ov_replace(
+    [=[        std::shared_ptr<ov_runtime_context> r_ctx = std::static_pointer_cast<ov_runtime_context>(ctx->runtime_context);
+        std::lock_guard<std::mutex> execution_lock(r_ctx->execution_mutex);
+]=]
+    [=[        std::shared_ptr<ov_runtime_context> r_ctx = std::static_pointer_cast<ov_runtime_context>(ctx->runtime_context);
+        // grpc-asr: one graph run at a time in a process with a text model,
+        // see asr_ggml_openvino_set_text_model
+        static std::mutex asr_one_at_a_time;
+        std::unique_lock<std::mutex> asr_serial;
+        if (asr_ggml_openvino_text_model()) {
+            asr_serial = std::unique_lock<std::mutex>(asr_one_at_a_time);
+        }
+        std::lock_guard<std::mutex> execution_lock(r_ctx->execution_mutex);
+]=]
+    "text model rules, part 3")
+  file(WRITE "${ggml_ov_directory}/utils.cpp" "${ggml_ov_text}")
 endif()

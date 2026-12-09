@@ -637,7 +637,13 @@ step, and the audio encoder always computes a whole 8 s of chunks, with the
 padded ones masked out of the attention, and returns the tokens of the real
 ones. One compiled text model and one compiled encoder, whatever the window
 lengths. The backend itself gets the argmax it lacked and two shape rules
-(`cmake/PatchGgmlOpenvino.cmake`, edit 4). The placement rule is the same
+(`cmake/PatchGgmlOpenvino.cmake`, edit 4). With a caption model loaded the
+backend also keeps the text model's attention cache at one size, and runs
+one graph at a time on the device, Whisper's included (edit 5; without
+these the Arc B70 lost card memory with every caption, and a request with
+several caption windows could stop for good in the GPU driver), so
+transcriptions do not overlap on the device in such a server. The placement
+rule is the same
 as on CUDA: every node on the device, the token choice included, or the
 server does not start.
 
