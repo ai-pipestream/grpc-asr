@@ -454,15 +454,50 @@ later request counts into `grpc_asr_audio_model_off_device_nodes_total`.
 `AudioModelInfo.host_bytes` reports what llama.cpp still holds in host
 memory for the model.
 
-ggml's OpenVINO backend does not run the audio encoder's graph: it reads a
-view of an input as a text model's dynamic sequence dimension (the
-encoder's convolution front end fails with a dynamic dimension mismatch),
-and its translation of `REPEAT` for the position embeddings produces a tile
-of the wrong shape. So a caption model with `GRPC_ASR_BACKEND=openvino` is
-refused at startup, in words. Making it run there means either extending
-that backend's translation for these graphs or carrying a second ggml
-backend for Intel in the OpenVINO image (llama.cpp's own Intel paths are
-SYCL and Vulkan); neither is part of this change.
+ggml's OpenVINO backend runs text-only models as it comes: it translates a
+graph once, compiles it for the device, and reuses the compiled model for
+every later graph with the same node count, leaf count and end names, with
+input shapes fixed at the first translation unless it knows an input by its
+role. A caption model broke that in four places, each seen on OpenVINO's
+CPU device before it was fixed:
+
+- The audio encoder cut the frames into chunks with a strided view of the
+  graph's input, which the backend reads as a text model's dynamic sequence
+  dimension ("Dynamic dim value mismatch for IM2COL node"), and repeated a
+  view of the position table, which the backend does not slice (a tile of
+  the whole table). The encoder now reshapes and permutes the input and
+  adds the position rows by broadcast, on every backend; the arithmetic is
+  the same.
+- The encoder's graph depends on the number of 1 s chunks in the audio, one
+  to eight, all with the same node count: the second length met the first
+  length's compiled model ("Can't set the input tensor"), and a compiled
+  model per length would hold the encoder's weights eight times. Under
+  OpenVINO the graph always has eight chunks; the frames are padded with
+  zero chunks, an attention mask keeps padded tokens out of every real
+  token's attention, and only the real chunks' tokens are returned.
+- llama.cpp builds the token input, the embedding input and a mixed input
+  side by side and selects one per step, and selects again between the
+  scores and the device sampler depending on whether the step asks for a
+  token. All of these are one graph to the backend's key. Under OpenVINO
+  the text model has one input path (token rows times a blend value, plus
+  embedding rows; a token step sends a single zero for the embeddings) and
+  computes the sampler in every step.
+- The backend had no ARGMAX, so llama.cpp chose the token in host memory,
+  and its RESHAPE rules froze the row in front of the argmax at the size of
+  the first step. Both are added to the backend.
+
+The switches are `asr_llama_set_one_input_graph` and
+`asr_mtmd_set_fixed_audio_window` (`cmake/PatchLlamaFixedGraphs.cmake`),
+set by `AudioCaptionModel` for an OpenVINO device and off otherwise; the
+backend's side is edit 4 of `cmake/PatchGgmlOpenvino.cmake`. The result is
+one compiled text model and one compiled audio encoder for the life of the
+process, each with its weights on the device once.
+
+One more copy to the host was found on the way and removed on every
+backend: with the token chosen on the device, llama.cpp still copied the
+row of scores the choice was made from to host memory in every step.
+`cmake/PatchLlamaPlacement.cmake` now takes that row out of what the greedy
+sampler hands back.
 
 The catalogue pins two caption models. `qwen3-omni-captioner` is a
 third-party GGUF conversion of the publisher's weights (the publisher

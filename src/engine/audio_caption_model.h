@@ -123,6 +123,7 @@ class AudioCaptionModel {
     AudioCaptionLimits limits_;
     int threads_ = 1;
     size_t sample_rate_ = 0;
+    bool fixed_graphs_ = false;
     ggml_backend_dev_t required_device_ = nullptr;
     llama_model* model_ = nullptr;
     llama_context* context_ = nullptr;

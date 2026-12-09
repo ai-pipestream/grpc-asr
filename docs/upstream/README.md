@@ -7,6 +7,13 @@ patches that apply to `ggml-org/llama.cpp`, where the backend is developed,
 each with a note on what was seen and how it was checked. None of them has
 been sent upstream yet.
 
+The build carries a fourth edit that has no patch here yet: what a caption
+model's text graph needs from the backend (ARGMAX for llama.cpp's greedy
+device sampler, a RESHAPE rule for the row in front of it, and a free shape
+for the embedding input of grpc-asr's one-input graph). It is described in
+`cmake/PatchGgmlOpenvino.cmake`, edit 4, and in `docs/design.md`. The ARGMAX
+part stands on its own and would be the piece to send.
+
 | Patch | Note | What it does |
 |---|---|---|
 | `ggml-openvino-q5_0.patch` | `ggml-openvino-q5_0.md` | Runs Q5_0 weights on the device |

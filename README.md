@@ -613,8 +613,10 @@ each step's tokens up there, and it reads a score for every token of the
 vocabulary back to the host to choose the next one. This build does
 neither: the token table is loaded onto the device with the rest of the
 weights (a one-line patch at fetch time, `cmake/PatchLlamaPlacement.cmake`),
-and the next token is chosen by an argmax at the end of the step's graph, so
-a step sends one token id to the device and gets one back. The warmup at
+and the next token is chosen by an argmax at the end of the step's graph.
+llama.cpp would still copy the row of scores behind that choice to the host
+in every step; the same patch file stops that, so a step sends one token id
+to the device and gets one back. The warmup at
 startup fails on any node off the device, and on a token chosen in host
 memory:
 
@@ -622,13 +624,22 @@ memory:
 grpc-asr audio model loaded: qwen3-asr-0.6b (audio captions, a stand-in that writes what is spoken) on CPU; weights 966.2 MiB and working memory 480.0 MiB on the device, 0.0 MiB in host memory; compute nodes on the device: 4390/4390
 ```
 
-**Backends.** `cuda` and `cpu` run a caption model. `openvino` does not:
-ggml's OpenVINO backend translates a fixed set of graph shapes, and the
-audio encoder's graph is not among them (its convolution front end and its
-repeated position embeddings fail in translation). The server therefore
-refuses a caption model at startup with `GRPC_ASR_BACKEND=openvino` and
-says why, instead of failing on the first window. llama.cpp's own Intel
-paths are SYCL and Vulkan, which this build does not carry.
+**Backends.** `cuda`, `openvino` and `cpu` run a caption model. OpenVINO
+needs the model built differently. ggml's OpenVINO backend translates a
+graph once, compiles it for the device with its own copy of the weights,
+and runs that for every later graph of the same size. llama.cpp builds a
+different graph for a step of tokens, a step of audio, and a step that asks
+for a token or not, and its audio front end builds one per audio length.
+Under `GRPC_ASR_BACKEND=openvino` the build therefore gives each of the two
+one fixed graph (`cmake/PatchLlamaFixedGraphs.cmake`): the text model takes
+tokens and audio rows through the same input and chooses a token in every
+step, and the audio encoder always computes a whole 8 s of chunks, with the
+padded ones masked out of the attention, and returns the tokens of the real
+ones. One compiled text model and one compiled encoder, whatever the window
+lengths. The backend itself gets the argmax it lacked and two shape rules
+(`cmake/PatchGgmlOpenvino.cmake`, edit 4). The placement rule is the same
+as on CUDA: every node on the device, the token choice included, or the
+server does not start.
 
 **The stand-in.** `qwen3-asr-0.6b` is Qwen3-ASR-0.6B as converted and
 published by ggml-org: the same construction (the same audio front end in

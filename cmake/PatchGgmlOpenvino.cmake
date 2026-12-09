@@ -1,6 +1,7 @@
-# Three edits to ggml's OpenVINO backend, in the pinned whisper.cpp's ggml.
-# Each is also kept as a diff for the backend's maintainers, with a write-up,
-# under docs/upstream/. Keep the two forms in step.
+# Four edits to ggml's OpenVINO backend, in the pinned whisper.cpp's ggml.
+# The first three are also kept as diffs for the backend's maintainers, with
+# write-ups, under docs/upstream/. Keep the two forms in step. The fourth has
+# no diff there yet.
 # Applied in place like the other patches: idempotent, and a changed upstream
 # source stops the configure instead of building unpatched.
 #
@@ -49,6 +50,22 @@
 #    same way every time. The backend now asks for OPTIMIZE_SPEED: a blob
 #    holds its weights, costs about as much disk as the graph's weights, and
 #    loads several times faster than the weightless one did.
+#
+# 4. What a caption model's text graph needs (no diff under docs/upstream/
+#    yet). The backend's own notes say it runs text-only models; llama.cpp's
+#    audio input and its sampling on the device were refused or mistranslated.
+#    Together with cmake/PatchLlamaFixedGraphs.cmake, which makes llama.cpp
+#    build one graph for every step, three things make it run:
+#    - ARGMAX, as a TopK of one over the last axis (first of equal maxima, as
+#      ggml has it). It is what llama.cpp's greedy sampler adds to the graph,
+#      so the next token is chosen on the device; without it llama.cpp falls
+#      back to copying every score to host memory, which grpc-asr refuses.
+#    - The reshape in front of that ARGMAX keeps one row of any length. The
+#      backend's shape rules for RESHAPE fixed the row to the size it had in
+#      the step that was translated, a step that asked for no token.
+#    - The embedding input of the one-input graph (token rows times a blend
+#      value, plus this input) is declared with two free dimensions: one
+#      value in a token step, a row per audio token in an audio step.
 set(ggml_ov_directory "${whisper_SOURCE_DIR}/ggml/src/ggml-openvino")
 set(q5_0_marker "GGML_TYPE_Q5_0")
 
@@ -265,4 +282,143 @@ if(ggml_ov_done EQUAL -1)
     }"
     "cache mode")
   file(WRITE "${ggml_ov_directory}/ggml-openvino-extra.cpp" "${ggml_ov_text}")
+endif()
+
+# --- 4. a caption model's text graph ------------------------------------------
+file(READ "${ggml_ov_directory}/openvino/op/argsort.cpp" ggml_ov_text)
+string(FIND "${ggml_ov_text}" "translate_argmax" ggml_ov_done)
+if(ggml_ov_done EQUAL -1)
+  asr_ggml_ov_replace(
+    [=[
+
+}  // namespace op
+]=]
+    [=[
+
+// grpc-asr (cmake/PatchWhisperOpenvinoCaption.cmake): ARGMAX, so a greedy
+// sampler's choice of the next token is part of the device's graph. ggml takes
+// the first of equal maxima along its axis 0, which is the last axis here.
+OutputVector translate_argmax(const NodeContext & context) {
+    num_inputs_check(context, 1, 1);
+
+    auto input = process_view_input_new(context, 0);
+
+    auto k = ov::op::v0::Constant::create(ov::element::i64, {}, {1});
+    auto topk = std::make_shared<ov::op::v11::TopK>(input, k, -1, ov::op::v11::TopK::Mode::MAX,
+                                                    ov::op::v11::TopK::SortType::SORT_VALUES,
+                                                    context.get_output_type(), true);
+
+    return rename_outputs_with_suffix({topk->output(1)}, context.get_name());
+}
+
+}  // namespace op
+]=]
+    "ARGMAX translation")
+  file(WRITE "${ggml_ov_directory}/openvino/op/argsort.cpp" "${ggml_ov_text}")
+endif()
+
+file(READ "${ggml_ov_directory}/openvino/op_table.h" ggml_ov_text)
+string(FIND "${ggml_ov_text}" "translate_argmax" ggml_ov_done)
+if(ggml_ov_done EQUAL -1)
+  asr_ggml_ov_replace(
+    [=[GGML_OP_CONVERTER(translate_argsort);
+GGML_OP_CONVERTER(translate_flash_attn_ext);
+]=]
+    [=[GGML_OP_CONVERTER(translate_argsort);
+GGML_OP_CONVERTER(translate_argmax);
+GGML_OP_CONVERTER(translate_flash_attn_ext);
+]=]
+    "converter declaration")
+  file(WRITE "${ggml_ov_directory}/openvino/op_table.h" "${ggml_ov_text}")
+endif()
+
+file(READ "${ggml_ov_directory}/openvino/op_table.cpp" ggml_ov_text)
+string(FIND "${ggml_ov_text}" "GGML_OP_ARGMAX" ggml_ov_done)
+if(ggml_ov_done EQUAL -1)
+  asr_ggml_ov_replace(
+    [=[        {"GGML_OP_ARGSORT",         op::translate_argsort                          },
+        {"GGML_OP_SUB",             op::translate_1to1_match_2_inputs<v1::Subtract>},
+]=]
+    [=[        {"GGML_OP_ARGSORT",         op::translate_argsort                          },
+        {"GGML_OP_ARGMAX",          op::translate_argmax                           },
+        {"GGML_OP_SUB",             op::translate_1to1_match_2_inputs<v1::Subtract>},
+]=]
+    "op table entry")
+  file(WRITE "${ggml_ov_directory}/openvino/op_table.cpp" "${ggml_ov_text}")
+endif()
+
+file(READ "${ggml_ov_directory}/openvino/op/reshape.cpp" ggml_ov_text)
+string(FIND "${ggml_ov_text}" "case 10:" ggml_ov_done)
+if(ggml_ov_done EQUAL -1)
+  asr_ggml_ov_replace(
+    [=[        break;
+    default:
+]=]
+    [=[        break;
+    case 10:
+        // grpc-asr: one row of any length, see GgmlOvDecoder::compute_op_case
+        shape = {1, 1, 1, -1};
+        break;
+    default:
+]=]
+    "reshape case 10")
+  file(WRITE "${ggml_ov_directory}/openvino/op/reshape.cpp" "${ggml_ov_text}")
+endif()
+
+file(READ "${ggml_ov_directory}/ggml-decoder.h" ggml_ov_text)
+string(FIND "${ggml_ov_text}" "is_inp_embd_any" ggml_ov_done)
+if(ggml_ov_done EQUAL -1)
+  asr_ggml_ov_replace(
+    [=[
+
+    static bool is_inp_mask(const ggml_tensor * tensor, const ggml_tensor * op) {
+]=]
+    [=[
+
+    // grpc-asr one-input graph (llama.cpp patched by cmake/PatchLlamaOneInput.cmake):
+    // inp_embd = token_rows * blend + embd, with embd a graph input
+    static bool is_inp_embd_any(const ggml_tensor * tensor, const ggml_tensor * op) {
+        return tensor != nullptr && op->op == GGML_OP_ADD && tensor == op->src[1] && tensor->op == GGML_OP_NONE &&
+               (tensor->flags & GGML_TENSOR_FLAG_INPUT) && tensor->type == GGML_TYPE_F32 &&
+               op->src[0] != nullptr && op->src[0]->op == GGML_OP_MUL && op->src[0]->src[0] != nullptr &&
+               op->src[0]->src[0]->op == GGML_OP_GET_ROWS;
+    }
+
+    static bool is_inp_mask(const ggml_tensor * tensor, const ggml_tensor * op) {
+]=]
+    "embedding input test")
+  file(WRITE "${ggml_ov_directory}/ggml-decoder.h" "${ggml_ov_text}")
+endif()
+
+file(READ "${ggml_ov_directory}/ggml-decoder.cpp" ggml_ov_text)
+string(FIND "${ggml_ov_text}" "is_inp_embd_any(input, op)" ggml_ov_done)
+if(ggml_ov_done EQUAL -1)
+  asr_ggml_ov_replace(
+    [=[            const auto * consumer = m_cgraph->nodes[i];
+            if (consumer->op == GGML_OP_MUL_MAT_ID && consumer->src[1] == node) {
+]=]
+    [=[            const auto * consumer = m_cgraph->nodes[i];
+            if (consumer->op == GGML_OP_ARGMAX && consumer->src[0] == node && node->ne[1] == 1 && node->ne[2] == 1 &&
+                node->ne[3] == 1) {
+                // grpc-asr: the logits as one row in front of ARGMAX, whatever number
+                // of rows this step asked for when the model was compiled
+                return 10;
+            }
+            if (consumer->op == GGML_OP_MUL_MAT_ID && consumer->src[1] == node) {
+]=]
+    "row in front of ARGMAX")
+  asr_ggml_ov_replace(
+    [=[        input_shape = ov::PartialShape{1, 1, 1, m_is_static ? m_compute_params.output_len : -1};
+
+]=]
+    [=[        input_shape = ov::PartialShape{1, 1, 1, m_is_static ? m_compute_params.output_len : -1};
+
+    } else if (is_inp_embd_any(input, op)) {
+        // grpc-asr: one input for token steps ([1, 1], zero) and embedding steps
+        // ([n_embd, n_tokens]) alike, so one compiled model serves both
+        input_shape = ov::PartialShape{1, 1, -1, -1};
+
+]=]
+    "embedding input shape")
+  file(WRITE "${ggml_ov_directory}/ggml-decoder.cpp" "${ggml_ov_text}")
 endif()

@@ -15,9 +15,10 @@
 // audio-event-model-test. The test fails when the device cannot be opened,
 // or when a compute node runs anywhere else, the lookup of a step's tokens
 // and the choice of the next token included.
-// On the OpenVINO backend the model is refused at startup (ggml's OpenVINO
-// backend does not run the audio encoder's graph), and the test checks the
-// refusal instead.
+// On the OpenVINO backend the two graphs are built to one fixed shape each
+// (cmake/PatchLlamaFixedGraphs.cmake) and the cases are the same: the
+// recording, a part of it and windows of four more lengths all go through
+// the one audio graph and have to come out as the words that are spoken.
 //
 // Needs GRPC_ASR_TEST_AUDIO_MODELS_DIR (holding audio/qwen3-asr-0.6b, as
 // scripts/fetch-audio-models.sh writes it) and GRPC_ASR_TEST_SAMPLE; skips
@@ -237,26 +238,6 @@ int main() {
         return missing_model_input("no fixture wav at $GRPC_ASR_TEST_SAMPLE");
     }
     try {
-        if (const char* device = env_or_null("GRPC_ASR_TEST_AUDIO_DEVICE");
-            device != nullptr && std::string(device) == "openvino") {
-            // The OpenVINO backend does not run a caption model's audio
-            // encoder. What this build promises there is a startup that
-            // says so, before anything is loaded; when the backend learns
-            // the graph, this case is replaced by the cases below.
-            const std::string dir = asr::engine::audio_model_dir(models_dir, kId);
-            const std::string refusal = thrown_by([&] {
-                AudioCaptionModel(kId, dir + "/" + kModelFile, dir + "/" + kProjectorFile,
-                                  test_device(), 2);
-            });
-            require(refusal.starts_with("GRPC_ASR_BACKEND=openvino: audio caption model "
-                                        "'qwen3-asr-0.6b' cannot run on OpenVINO ") &&
-                        refusal.contains("does not run the audio encoder") &&
-                        refusal.contains("nothing runs on the CPU instead") &&
-                        refusal.contains("GRPC_ASR_AUDIO_CAPTION_MODELS"),
-                    "a caption model on the OpenVINO backend is refused in words: " + refusal);
-            std::println("audio-caption-model-test: ok (refused on the OpenVINO backend)");
-            return 0;
-        }
         verify_model(models_dir, pcm_from_wav(wav));
         verify_refusals(models_dir);
     } catch (const std::exception& error) {

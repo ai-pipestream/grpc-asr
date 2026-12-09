@@ -20,6 +20,8 @@ extern "C" {
 typedef void (*asr_llama_placement_fn)(void* user, const char* stage, ggml_backend_sched_t sched,
                                        struct ggml_cgraph* graph);
 void asr_llama_set_placement_observer(asr_llama_placement_fn fn, void* user);
+void asr_llama_set_one_input_graph(int on);
+void asr_mtmd_set_fixed_audio_window(int on);
 }
 
 namespace asr::engine {
@@ -91,23 +93,21 @@ AudioCaptionModel::AudioCaptionModel(std::string id, const std::string& model_pa
     required_device_ = device_.device != nullptr
                            ? device_.device
                            : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    // ggml's OpenVINO backend translates the graphs of Whisper, of a text
-    // model and of this service's own audio models, and not the graph of
-    // llama.cpp's audio encoder (its convolution front end and its repeated
-    // position embeddings are refused in translation). Said here, at
-    // startup, in words, rather than as an OpenVINO exception out of the
-    // first window.
-    if (device_.device != nullptr &&
+    // ggml's OpenVINO backend translates a graph once, compiles it for the
+    // device, and runs that for every later graph of the same size and end
+    // names. llama.cpp and libmtmd build a different graph per kind of step
+    // (tokens or audio rows in, a token asked for or not) and per audio
+    // length, so there the two are built to one fixed graph each
+    // (cmake/PatchLlamaFixedGraphs.cmake): one compiled text model and one
+    // compiled audio encoder, each holding its weights on the device once.
+    fixed_graphs_ =
+        device_.device != nullptr &&
         std::string_view(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device_.device))) ==
-            "OPENVINO") {
-        throw std::invalid_argument(
-            device_.requirement + ": " + what + " cannot run on " + device_.label +
-            ": this build's OpenVINO backend does not run the audio encoder of a caption "
-            "model, and nothing runs on the CPU instead. Audio captions need "
-            "GRPC_ASR_BACKEND=cuda (or cpu); leave GRPC_ASR_AUDIO_CAPTION_MODELS empty here");
-    }
+            "OPENVINO";
     const std::lock_guard<std::mutex> lock(g_inference);
     try {
+        asr_llama_set_one_input_graph(fixed_graphs_ ? 1 : 0);
+        asr_mtmd_set_fixed_audio_window(fixed_graphs_ ? 1 : 0);
         // One device, every layer on it. An empty device list is llama.cpp's
         // word for "host memory only", which is what the cpu backend asks
         // for even in a build that carries a GPU backend.
@@ -320,6 +320,8 @@ AudioCaption AudioCaptionModel::run(std::span<const float> pcm, uint32_t max_tok
         }
     } observing(this, seen);
 
+    asr_llama_set_one_input_graph(fixed_graphs_ ? 1 : 0);
+    asr_mtmd_set_fixed_audio_window(fixed_graphs_ ? 1 : 0);
     // Every caption starts from an empty context: a window is described on
     // its own, never in the light of the one before.
     llama_memory_clear(llama_get_memory(context_), true);
