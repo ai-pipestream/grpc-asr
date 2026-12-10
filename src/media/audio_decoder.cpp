@@ -7,6 +7,10 @@
 #define MA_NO_NODE_GRAPH
 #define MA_NO_GENERATION
 #define MA_NO_RESOURCE_MANAGER
+// llama.cpp's libmtmd compiles its own private copy of miniaudio, and
+// miniaudio defines this one lock as a plain global whatever MA_API says.
+// Two copies in one binary then fail to link, so ours gets its own name.
+#define ma_atomic_global_lock grpc_asr_ma_atomic_global_lock
 #include "miniaudio.h"
 
 #include "media/audio_decoder.h"

@@ -12,6 +12,7 @@ enum class AudioModelTask {
     kSpeakerEmbedding,
     kLanguageId,
     kAudioEmbedding,
+    kAudioCaption,
 };
 
 // One published audio model this build knows how to run: where its weights
@@ -46,6 +47,11 @@ struct AudioModelCatalogEntry {
     bool non_commercial;
     // The data the publisher says the weights were trained on.
     std::string_view training_data;
+    // True for a small model of the same construction as a larger one of
+    // its task, kept to test the runtime and to prove it on a device the
+    // large one does not fit. What it writes is not what the task promises:
+    // qwen3-asr-0.6b writes the words that are spoken, not a description.
+    bool stand_in = false;
 
     // "https://huggingface.co/<repository>/tree/<revision>".
     std::string source_url() const;

@@ -44,9 +44,10 @@ non-speech token suppression), `channel_mode` (`MIXDOWN` or `PER_CHANNEL`),
 3c), `speaker_embeddings` (a speaker embedding per window, from a
 speaker embedding model the server loaded; see 3c), `language_id` (the
 spoken language per window, from a spoken language model the server
-loaded; see 3c) and `audio_embeddings` (a general audio embedding per
+loaded; see 3c), `audio_embeddings` (a general audio embedding per
 window, from an audio embedding model the server loaded, which hears a
-48 kHz decode of its own; see 3c).
+48 kHz decode of its own; see 3c) and `audio_captions` (a description in
+words per window, from an audio caption model the server loaded; see 3c).
 
 Events, in order:
 
@@ -183,7 +184,7 @@ Validation and endpoint authorization run before any media byte is decoded:
   absent. Text with no segment to carry it (`response_format=json`, or an
   empty `segments` beside it) becomes one segment spanning the media.
 
-### 3c. Audio models beside the transcript (`TranscribeOptions.audio_events`, `speaker_embeddings`)
+### 3c. Audio models beside the transcript (`TranscribeOptions.audio_events`, `speaker_embeddings`, `language_id`, `audio_embeddings`, `audio_captions`)
 
 Small audio models run over the PCM the transcription already decodes. The
 service taps the reader each transcription pulls its samples through, so the
@@ -201,8 +202,9 @@ for CED), and the results leave on the same stream as the segments:
   memory, node placement, licence, origin and weights hash.
 
 Models are named in `GRPC_ASR_AUDIO_EVENT_MODELS` (and
-`GRPC_ASR_SPEAKER_EMBEDDING_MODELS`, `GRPC_ASR_LANGUAGE_ID_MODELS` and
-`GRPC_ASR_AUDIO_EMBEDDING_MODELS`, below) and loaded at startup on the
+`GRPC_ASR_SPEAKER_EMBEDDING_MODELS`, `GRPC_ASR_LANGUAGE_ID_MODELS`,
+`GRPC_ASR_AUDIO_EMBEDDING_MODELS` and `GRPC_ASR_AUDIO_CAPTION_MODELS`,
+below) and loaded at startup on the
 backend's device. The catalogue (`src/engine/audio_model_catalog.cpp`)
 pins each model's publisher repository, revision, file hashes and licence;
 the server loads only files with the pinned SHA-256 from
@@ -394,9 +396,146 @@ On the CPU backend the embedding is the transformers library's to the
 sixth decimal; on an OpenVINO device, in 16-bit floats, to a cosine of
 0.99998.
 
-The folded Document carries none of the four: the vendored Document
-schema has no typed slot for sound events, for a vector of floats or for a
-second language reading, and nothing is written to a custom field or over
+Audio captions (`TranscribeOptions.audio_captions`, models in
+`GRPC_ASR_AUDIO_CAPTION_MODELS`) are the fifth task, and the first whose
+model is not one of this service's own graphs:
+
+- `AudioCaptionWindow` (response event 11): one per window, in time order,
+  as soon as it is written, with the window's time range, the text, the
+  tokens the audio and the prompt took, the tokens written, and `truncated`
+  when the text stopped at the limit. Windows tile the audio, `window_ms`
+  long (5 to 60 s, 30 s by default); the last one ends where the audio does
+  and is dropped when it is under one second.
+- `TranscriptComplete.audio_caption_summary`: model, caption count, audio
+  described, the window and limit used, tokens written, captions cut short.
+- `AudioModelInfo.host_bytes` and `stand_in`: see below.
+
+The model is Qwen3-Omni-30B-A3B-Captioner, a text model with an audio
+encoder in front, and llama.cpp is the runtime that runs such a model on
+ggml. So llama.cpp is fetched after whisper.cpp (tag v0.6.0, the one the
+pinned whisper.cpp pairs itself with in its own talk-llama example), finds
+the `ggml` target whisper.cpp created and builds on it, and its library and
+libmtmd are linked into the server: one ggml, one set of backends, one
+device. Nothing else of llama.cpp is built (no server, no tools, no
+common library). `AudioCaptionModel` (`src/engine/audio_caption_model.cpp`)
+holds the text model, a context and the audio front end; one caption is one
+ChatML turn that holds the audio and nothing else, as the publisher's card
+prescribes, decoded greedily, with the context cleared before each window
+so that a caption depends on its own audio alone. Inference is serialized
+process-wide: two windows are never decoded at once on one context.
+
+A caption takes seconds where the other models take milliseconds, so it
+does not run on the transcription's thread. `AudioCaptioner`
+(`src/engine/audio_captioner.cpp`) is fed from the same tap as the other
+models, cuts the PCM into windows and hands each to a thread of its own:
+one window is being described, at most one waits, and one fills. When the
+transcription gets a whole window ahead, the tap blocks until the model is
+free, which is the stream's ordinary backpressure and bounds memory at
+three windows of PCM however long the media. A stream that ends, is
+cancelled, or whose client stops reading sets a stop flag the decoding loop
+checks before every token.
+
+Placement is recorded by a two-line hook patched into llama.cpp at fetch
+time (`cmake/PatchLlamaPlacement.cmake`): after each graph the text model
+or the audio encoder computes, the scheduler's choice for every node is
+counted the way it is for Whisper. Two things llama.cpp does in host memory
+by default are moved onto the device. It always keeps the input layer (the
+token table) in host memory, so each step's lookup (`GET_ROWS`) runs on the
+CPU backend and no setting changes that; the same patch file assigns the
+input layer to the device of layer 0, so the table and the lookup are on
+the device. And it reads the scores of the whole vocabulary back to choose
+the next token; here the context is created with a greedy sampler that
+llama.cpp appends to the graph as an argmax, with one output per step, so
+only the chosen token id crosses back (and the context reserves no score
+buffer for 512 outputs, which took 280 MiB off the working memory of the
+small model). A node off the device fails the warmup at startup, as does a
+token that was not chosen on the device, and a node off the device in a
+later request counts into `grpc_asr_audio_model_off_device_nodes_total`.
+`AudioModelInfo.host_bytes` reports what llama.cpp still holds in host
+memory for the model.
+
+ggml's OpenVINO backend runs text-only models as it comes: it translates a
+graph once, compiles it for the device, and reuses the compiled model for
+every later graph with the same node count, leaf count and end names, with
+input shapes fixed at the first translation unless it knows an input by its
+role. A caption model broke that in four places, each seen on OpenVINO's
+CPU device before it was fixed:
+
+- The audio encoder cut the frames into chunks with a strided view of the
+  graph's input, which the backend reads as a text model's dynamic sequence
+  dimension ("Dynamic dim value mismatch for IM2COL node"), and repeated a
+  view of the position table, which the backend does not slice (a tile of
+  the whole table). The encoder now reshapes and permutes the input and
+  adds the position rows by broadcast, on every backend; the arithmetic is
+  the same.
+- The encoder's graph depends on the number of 1 s chunks in the audio, one
+  to eight, all with the same node count: the second length met the first
+  length's compiled model ("Can't set the input tensor"), and a compiled
+  model per length would hold the encoder's weights eight times. Under
+  OpenVINO the graph always has eight chunks; the frames are padded with
+  zero chunks, an attention mask keeps padded tokens out of every real
+  token's attention, and only the real chunks' tokens are returned.
+- llama.cpp builds the token input, the embedding input and a mixed input
+  side by side and selects one per step, and selects again between the
+  scores and the device sampler depending on whether the step asks for a
+  token. All of these are one graph to the backend's key. Under OpenVINO
+  the text model has one input path (token rows times a blend value, plus
+  embedding rows; a token step sends a single zero for the embeddings) and
+  computes the sampler in every step.
+- The backend had no ARGMAX, so llama.cpp chose the token in host memory,
+  and its RESHAPE rules froze the row in front of the argmax at the size of
+  the first step. Both are added to the backend. The argmax is built from
+  operations with one output each (largest value of the row, the positions
+  equal to it, the smallest of those): a TopK of one ran on OpenVINO's CPU
+  device, and the GPU plugin on the Arc B70 refused its index output as
+  the graph's result.
+
+The switches are `asr_llama_set_one_input_graph` and
+`asr_mtmd_set_fixed_audio_window` (`cmake/PatchLlamaFixedGraphs.cmake`),
+set by `AudioCaptionModel` for an OpenVINO device and off otherwise; the
+backend's side is edit 4 of `cmake/PatchGgmlOpenvino.cmake`. The result is
+one compiled text model and one compiled audio encoder for the life of the
+process, each with its weights on the device once.
+
+Two more things came from the first server runs on the Arc B70, and are
+edit 5 of the same patch, set by `AudioCaptionModel` through
+`asr_ggml_openvino_set_text_model` before it creates the context:
+
+- The backend passes the text model's attention cache to every step cut to
+  the positions in use. On the card that cost 169 MiB of memory per 11 s
+  caption that never came back. The cache now goes in at its full size and
+  the step's part of it is not written back through remote tensors; the
+  server's card memory is then flat over captions of every length.
+- A request with several caption windows has Whisper and the caption model
+  at work at the same moment (captions are written on a worker thread while
+  Whisper decodes on). Two graph runs inside OpenVINO's GPU plugin at once
+  stopped for good in the Intel driver. In a process with a caption model
+  the backend runs one graph at a time. Whisper's requests no longer overlap
+  on the device there; a server without a caption model is unchanged.
+  `openvino-full-test` runs the two together under a time limit.
+
+The backend's stateful execution, which keeps the cache inside the compiled
+model, would avoid passing it at all. It was tried and reverted: on the B70
+it took card memory at about 2.6 GiB per second during the first caption.
+
+One more copy to the host was found on the way and removed on every
+backend: with the token chosen on the device, llama.cpp still copied the
+row of scores the choice was made from to host memory in every step.
+`cmake/PatchLlamaPlacement.cmake` now takes that row out of what the greedy
+sampler hands back.
+
+The catalogue pins two caption models. `qwen3-omni-captioner` is a
+third-party GGUF conversion of the publisher's weights (the publisher
+released safetensors only): 17.3 GiB of text model at 4 bits and 2.1 GiB of
+audio encoder. `qwen3-asr-0.6b` is ggml-org's conversion of Qwen3-ASR-0.6B,
+the same construction at a small fraction of the size, marked `stand_in`: the
+tests run it, because its output is checkable (it writes what is spoken)
+and it fits anywhere. Nothing in the code is specific to either.
+
+The folded Document carries none of the five: the vendored Document
+schema has no typed slot for sound events, for a vector of floats, for a
+second language reading or for a description of a stretch of audio, and
+nothing is written to a custom field, into the transcript's text or over
 the transcript's language in their place. They stay on the typed stream
 until the schema gains one.
 

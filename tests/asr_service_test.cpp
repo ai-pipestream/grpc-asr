@@ -93,6 +93,7 @@ struct StreamResult {
     std::vector<asrv1::SpeakerEmbeddingWindow> speaker_embeddings;
     std::vector<asrv1::LanguageIdWindow> language_ids;
     std::vector<asrv1::AudioEmbeddingWindow> audio_embeddings;
+    std::vector<asrv1::AudioCaptionWindow> audio_captions;
     // Set when a final segment was received before the upload finished —
     // the wire-level proof the server is not batching.
     bool final_before_upload_done = false;
@@ -145,6 +146,9 @@ void consume_event(StreamResult& result, const asrv1::TranscribeResponse& respon
             break;
         case asrv1::TranscribeResponse::kAudioEmbedding:
             result.audio_embeddings.push_back(response.audio_embedding());
+            break;
+        case asrv1::TranscribeResponse::kAudioCaption:
+            result.audio_captions.push_back(response.audio_caption());
             break;
         default:
             break;
@@ -3721,6 +3725,463 @@ bool verify_audio_embeddings(const std::shared_ptr<grpc::Channel>& channel, asr:
     return true;
 }
 
+// Descriptions in words on the Transcribe stream
+// (TranscribeOptions.audio_captions), under the same rules as the other
+// audio models: the refusals need no model, and the caption cases run
+// qwen3-asr-0.6b from <models_dir>/audio/qwen3-asr-0.6b, the small model of
+// the same construction as the captioner that this build's catalogue marks
+// as a stand-in. It writes what is spoken, which is what makes its output
+// checkable: jfk.wav has one well-known sentence in it. Returns false when
+// the caption cases did not run.
+bool verify_audio_captions(const std::shared_ptr<grpc::Channel>& channel, asr::Config config,
+                           asr::engine::ModelPool& pool, const std::string& jfk,
+                           uint16_t metrics_port) {
+    // The suite's main server loaded no audio model.
+    asrv1::TranscribeOptions captioned = options_for("tiny.en");
+    captioned.mutable_audio_captions();
+    StreamResult result = transcribe(channel, captioned, jfk);
+    require(result.status.error_code() == grpc::StatusCode::FAILED_PRECONDITION &&
+                result.status.error_message().find("GRPC_ASR_AUDIO_CAPTION_MODELS") !=
+                    std::string::npos,
+            "audio_captions on a server without a model is FAILED_PRECONDITION, got " +
+                result.status.error_message());
+    require(result.finals.empty() && result.audio_captions.empty() && !result.got_complete,
+            "a refused request for captions is not answered with a transcript");
+    {
+        asrv1::TranscribeOptions remote = captioned;
+        remote.mutable_remote()->set_url("http://localhost:8000/v1/audio/transcriptions");
+        result = transcribe(channel, remote, jfk);
+        require(result.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+                    result.status.error_message().find("audio_captions cannot be combined "
+                                                       "with remote") != std::string::npos,
+                "audio_captions with remote is INVALID_ARGUMENT, got " +
+                    result.status.error_message());
+    }
+
+    // Startup refusals. Each is a server that does not start.
+    const auto startup_error = [&](const asr::Config& bad) {
+        try {
+            asr::engine::AudioModels models(bad, pool);
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+        return std::string();
+    };
+    const std::string id = "qwen3-asr-0.6b";
+    const asr::engine::AudioModelCatalogEntry* pin = asr::engine::find_audio_model(id);
+    require(pin != nullptr && pin->stand_in, "qwen3-asr-0.6b is in the catalogue as a stand-in");
+    const std::filesystem::path work = std::filesystem::temp_directory_path() /
+                                       ("grpc-asr-audio-caption-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(work / "audio" / id);
+    asr::Config bad = config;
+    bad.models_dir = work.string();
+    bad.audio_caption_models = {"qwen-huge"};
+    std::string message = startup_error(bad);
+    require(message.starts_with("GRPC_ASR_AUDIO_CAPTION_MODELS") &&
+                message.find("'qwen-huge' is not an audio caption model") != std::string::npos &&
+                message.find("(known: qwen3-omni-captioner, qwen3-asr-0.6b)") !=
+                    std::string::npos,
+            "an unknown caption model id stops startup and lists the known ids: " + message);
+    // A model of another task is not a caption model.
+    bad.audio_caption_models = {"clap-htsat-unfused"};
+    message = startup_error(bad);
+    require(message.find("'clap-htsat-unfused' is not an audio caption model") !=
+                std::string::npos,
+            "an embedding model named as a caption model stops startup: " + message);
+    bad.audio_caption_models = {id};
+    message = startup_error(bad);
+    require(message.find("has no file at") != std::string::npos &&
+                message.find(std::string(pin->weights_file)) != std::string::npos &&
+                message.find("scripts/fetch-audio-models.sh qwen3-asr-0.6b") !=
+                    std::string::npos &&
+                message.find("Apache-2.0") != std::string::npos,
+            "missing weights stop startup and name the download script and licence: " + message);
+    {
+        std::ofstream(work / "audio" / id / std::string(pin->weights_file)) << "not the weights";
+    }
+    message = startup_error(bad);
+    std::filesystem::remove_all(work);
+    require(message.find("is not the file this build pins") != std::string::npos,
+            "weights that are not the pinned bytes stop startup: " + message);
+
+    const std::string model_dir = asr::engine::audio_model_dir(config.models_dir, id);
+    if (!std::filesystem::exists(model_dir + "/" + std::string(pin->weights_file)) ||
+        !std::filesystem::exists(model_dir + "/" + std::string(pin->head_file))) {
+        return false;
+    }
+
+    // The sound event tagger rides along when it is provisioned, to show a
+    // caption model shares a stream with a model of the other kind.
+    const bool with_events = std::filesystem::exists(
+        asr::engine::audio_model_dir(config.models_dir, "ced-tiny") + "/model.safetensors");
+    config.audio_caption_models = {id};
+    if (with_events) {
+        config.audio_event_models = {"ced-tiny"};
+    }
+    asr::engine::AudioModels audio_models(config, pool);
+    asr::AsrServiceImpl service(config, pool, audio_models);
+    int port = 0;
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&service);
+    auto server = builder.BuildAndStart();
+    require(server != nullptr, "audio caption server started");
+    auto captioning = grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
+                                          grpc::InsecureChannelCredentials());
+    asr::engine::AudioCaptionModel* model = audio_models.caption_model("");
+    require(model != nullptr && model->id() == id && model->sample_rate() == 16000 &&
+                audio_models.caption_model(id) == model &&
+                audio_models.caption_model("other") == nullptr,
+            "the loaded caption model hears the transcript's 16 kHz audio");
+
+    const auto windows_before = scrape_metric_value(http_get_metrics(metrics_port),
+                                                    "grpc_asr_audio_caption_windows_total");
+    const auto tokens_before = scrape_metric_value(http_get_metrics(metrics_port),
+                                                   "grpc_asr_audio_caption_tokens_total");
+    require(windows_before.has_value() && tokens_before.has_value(),
+            "the caption counters are exported");
+    // Captions the service sent, and captions this test asked the model for
+    // itself to compare: the counters see only the service's.
+    double service_windows = 0;
+    double service_tokens = 0;
+    const auto count = [&](const StreamResult& from) {
+        service_windows += static_cast<double>(from.audio_captions.size());
+        for (const asrv1::AudioCaptionWindow& window : from.audio_captions) {
+            service_tokens += window.generated_tokens();
+        }
+    };
+
+    // The media's 16 kHz audio, decoded here the way the service decodes a
+    // WAV, one channel or the mixdown.
+    const auto pcm_of = [](const std::string& bytes, std::optional<uint32_t> source_channel) {
+        asr::media::ByteStream stream;
+        stream.append(bytes.data(), bytes.size());
+        stream.complete();
+        asr::media::AudioAtRate audio(stream, true, 16000, source_channel);
+        std::vector<float> pcm;
+        std::vector<float> buffer(16000);
+        while (const size_t got = audio.read(buffer.data(), buffer.size())) {
+            pcm.insert(pcm.end(), buffer.begin(),
+                       buffer.begin() + static_cast<std::ptrdiff_t>(got));
+        }
+        return pcm;
+    };
+    const auto of_channel = [](const StreamResult& from, uint32_t source_channel) {
+        std::vector<asrv1::AudioCaptionWindow> windows;
+        for (const asrv1::AudioCaptionWindow& window : from.audio_captions) {
+            if (window.has_channel() && window.channel() == source_channel) {
+                windows.push_back(window);
+            }
+        }
+        return windows;
+    };
+    const std::string sentence = "ask not what your country can do for you";
+
+    // The transcript is what it is without captions, and they ride along.
+    const StreamResult plain = transcribe(captioning, options_for("tiny.en"), jfk);
+    require(plain.status.ok() && plain.audio_captions.empty() &&
+                !plain.complete.has_audio_caption_summary(),
+            "no captions and no summary unless audio_captions was set");
+    result = transcribe(captioning, captioned, jfk);
+    require(result.status.ok(), "wav with audio_captions transcribes OK: " +
+                                    result.status.error_message());
+    require(final_text(result) == final_text(plain),
+            "audio_captions changes nothing about the transcript");
+    require(result.got_complete && result.complete_last,
+            "every caption arrives before the trailer");
+    require(result.audio_events.empty() && !result.complete.has_audio_event_summary(),
+            "a loaded tagger stays silent unless audio_events was set");
+    count(result);
+
+    // jfk.wav is 11 s and the default window is 30 s: one caption of all of
+    // it, and it is what the model writes about the media's own audio.
+    require(result.audio_captions.size() == 1,
+            "11 s are one caption, got " + std::to_string(result.audio_captions.size()));
+    const asrv1::AudioCaptionWindow first = result.audio_captions[0];
+    require(first.index() == 0 && first.start_ms() == 0 && first.end_ms() == 11000 &&
+                first.model() == id && !first.has_channel(),
+            "the caption covers the 11 s of the mixdown and names its model");
+    require(first.text().find(sentence) != std::string::npos,
+            "the caption is of this audio: " + first.text());
+    require(first.prompt_tokens() > 140 && first.prompt_tokens() < 180 &&
+                first.generated_tokens() > 10 && first.generated_tokens() < 64 &&
+                !first.truncated(),
+            "the caption carries its token counts: " + std::to_string(first.prompt_tokens()) +
+                " prompt, " + std::to_string(first.generated_tokens()) + " generated");
+    const std::vector<float> jfk_pcm = pcm_of(jfk, std::nullopt);
+    require(jfk_pcm.size() == 176000, "jfk.wav is 11 s at 16 kHz");
+    {
+        const asr::engine::AudioCaption own = model->caption(jfk_pcm, 512);
+        require(own.text == first.text() && own.prompt_tokens == first.prompt_tokens() &&
+                    own.generated_tokens == first.generated_tokens(),
+                "the caption is the model's description of the media's 16 kHz audio");
+    }
+    const asrv1::AudioCaptionSummary summary = result.complete.audio_caption_summary();
+    require(result.complete.has_audio_caption_summary() && summary.model() == id &&
+                summary.window_count() == 1 && summary.captioned_duration_ms() == 11000 &&
+                summary.window_ms() == 30000 && summary.max_tokens() == 512 &&
+                summary.generated_tokens() == first.generated_tokens() &&
+                summary.truncated_count() == 0,
+            "the summary states the window and the limit that were used and adds up the "
+            "captions");
+
+    // A shorter window and a tight token limit: 5 s, 5 s and a last second,
+    // each cut where the limit says.
+    asrv1::TranscribeOptions options = captioned;
+    options.mutable_audio_captions()->set_model(id);
+    options.mutable_audio_captions()->set_window_ms(5000);
+    options.mutable_audio_captions()->set_max_tokens(16);
+    result = transcribe(captioning, options, jfk);
+    require(result.status.ok() && result.audio_captions.size() == 3,
+            "5 s windows over 11 s are three captions: " + result.status.error_message() + ", " +
+                std::to_string(result.audio_captions.size()) + " captions");
+    count(result);
+    {
+        const uint64_t starts[] = {0, 5000, 10000};
+        const uint64_t ends[] = {5000, 10000, 11000};
+        uint32_t truncated = 0;
+        uint64_t generated = 0;
+        for (uint32_t i = 0; i < 3; i++) {
+            const asrv1::AudioCaptionWindow& window = result.audio_captions[i];
+            require(window.index() == i && window.start_ms() == starts[i] &&
+                        window.end_ms() == ends[i],
+                    "caption " + std::to_string(i) + " covers " +
+                        std::to_string(window.start_ms()) + " to " +
+                        std::to_string(window.end_ms()) + " ms");
+            require(window.generated_tokens() <= 16 &&
+                        window.truncated() == (window.generated_tokens() == 16),
+                    "a caption stops at the request's token limit and says so");
+            truncated += window.truncated() ? 1 : 0;
+            generated += window.generated_tokens();
+        }
+        const std::span<const float> second(jfk_pcm.data() + 80000, 80000);
+        const asr::engine::AudioCaption own = model->caption(second, 16);
+        require(own.text == result.audio_captions[1].text() &&
+                    own.truncated == result.audio_captions[1].truncated(),
+                "the second caption is the model's description of seconds 5 to 10");
+        const asrv1::AudioCaptionSummary& short_summary = result.complete.audio_caption_summary();
+        require(short_summary.window_count() == 3 &&
+                    short_summary.captioned_duration_ms() == 11000 &&
+                    short_summary.window_ms() == 5000 && short_summary.max_tokens() == 16 &&
+                    short_summary.generated_tokens() == generated &&
+                    short_summary.truncated_count() == truncated,
+                "the summary counts the captions, their tokens and the ones cut short");
+        require(truncated >= 1, "16 tokens cut at least one 5 s caption short");
+    }
+
+    // Bad options are refused before any media is read.
+    const auto refused = [&](asrv1::TranscribeOptions bad_options, const std::string& word) {
+        const StreamResult rejected = transcribe(captioning, bad_options, jfk);
+        require(rejected.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+                    rejected.status.error_message().find(word) != std::string::npos,
+                word + " is INVALID_ARGUMENT, got " + rejected.status.error_message());
+        require(!rejected.got_media_info, "refused before the media is read");
+    };
+    options = captioned;
+    options.mutable_audio_captions()->set_model("qwen-other");
+    refused(options, "'qwen-other' is not loaded (loaded: qwen3-asr-0.6b)");
+    options = captioned;
+    options.mutable_audio_captions()->set_window_ms(4999);
+    refused(options, "window_ms 4999 is not from 5000 to 60000");
+    options.mutable_audio_captions()->set_window_ms(60001);
+    refused(options, "window_ms 60001 is not from 5000 to 60000");
+    options = captioned;
+    options.mutable_audio_captions()->set_max_tokens(15);
+    refused(options, "max_tokens 15 is not from 16 to 1024");
+    options.mutable_audio_captions()->set_max_tokens(1025);
+    refused(options, "max_tokens 1025 is not from 16 to 1024");
+
+    // Per channel: each channel is described on its own and says which it
+    // is. Channel 0 is the speech, channel 1 is silent.
+    {
+        const std::string stereo = make_stereo_jfk_ch0_wav(jfk);
+        options = captioned;
+        options.set_channel_mode(asrv1::CHANNEL_MODE_PER_CHANNEL);
+        options.mutable_audio_captions()->set_max_tokens(64);
+        result = transcribe(captioning, options, stereo);
+        require(result.status.ok(),
+                "stereo per channel with audio_captions: " + result.status.error_message());
+        count(result);
+        require(result.audio_captions.size() == 2 && of_channel(result, 0).size() == 1 &&
+                    of_channel(result, 1).size() == 1,
+                "one caption for each of two channels, got " +
+                    std::to_string(result.audio_captions.size()));
+        require(of_channel(result, 0)[0].text().find(sentence) != std::string::npos &&
+                    of_channel(result, 1)[0].text().find(sentence) == std::string::npos,
+                "the spoken channel is described as the speech and the silent one is not: '" +
+                    of_channel(result, 0)[0].text() + "' and '" +
+                    of_channel(result, 1)[0].text() + "'");
+        require(of_channel(result, 0)[0].index() == 0 && of_channel(result, 1)[0].index() == 0 &&
+                    of_channel(result, 1)[0].end_ms() == 11000,
+                "each channel numbers its own captions");
+        require(result.complete.audio_caption_summary().window_count() == 2 &&
+                    result.complete.audio_caption_summary().captioned_duration_ms() == 22000,
+                "the summary adds the channels up");
+    }
+
+    // Media of under a second gets no caption, and a summary that says so.
+    {
+        options = captioned;
+        result = transcribe(captioning, options, make_wav(0.9, 440.0));
+        require(result.status.ok() && result.audio_captions.empty() &&
+                    result.complete.has_audio_caption_summary() &&
+                    result.complete.audio_caption_summary().window_count() == 0 &&
+                    result.complete.audio_caption_summary().captioned_duration_ms() == 0,
+                "0.9 s of audio is transcribed and not described: " +
+                    result.status.error_message());
+    }
+
+    // The captions are live: the first leaves while the client still holds
+    // the end of the media, not after the whole upload was read.
+    {
+        const std::string tone = make_wav(20.0, 440.0);
+        options = captioned;
+        options.mutable_audio_captions()->set_window_ms(10000);
+        options.mutable_audio_captions()->set_max_tokens(16);
+        auto stub = asrv1::AsrService::NewStub(captioning);
+        grpc::ClientContext context;
+        auto stream = stub->Transcribe(&context);
+        asrv1::TranscribeRequest request;
+        *request.mutable_options() = options;
+        stream->Write(request);
+        const size_t send_now = tone.size() - kChunk;
+        for (size_t offset = 0; offset < send_now; offset += kChunk) {
+            request.Clear();
+            request.mutable_chunk()->set_data(
+                tone.substr(offset, std::min(kChunk, send_now - offset)));
+            require(stream->Write(request), "the upload is accepted");
+        }
+        asrv1::TranscribeResponse response;
+        bool caption_during_upload = false;
+        size_t captions = 0;
+        while (!caption_during_upload && stream->Read(&response)) {
+            if (response.event_case() == asrv1::TranscribeResponse::kAudioCaption) {
+                caption_during_upload = true;
+                captions++;
+                service_tokens += response.audio_caption().generated_tokens();
+                require(response.audio_caption().index() == 0 &&
+                            response.audio_caption().end_ms() == 10000,
+                        "the first caption covers the first 10 s");
+            }
+        }
+        require(caption_during_upload,
+                "a caption arrives while the client still holds the last media chunk");
+        request.Clear();
+        request.mutable_chunk()->set_data(tone.substr(send_now));
+        stream->Write(request);
+        stream->WritesDone();
+        bool complete = false;
+        while (stream->Read(&response)) {
+            if (response.event_case() == asrv1::TranscribeResponse::kAudioCaption) {
+                require(!complete, "no caption after the trailer");
+                captions++;
+                service_tokens += response.audio_caption().generated_tokens();
+            } else if (response.event_case() == asrv1::TranscribeResponse::kComplete) {
+                complete = true;
+                require(response.complete().audio_caption_summary().window_count() == 2 &&
+                            response.complete().audio_caption_summary().captioned_duration_ms() ==
+                                20000,
+                        "20 s are two captions");
+            }
+        }
+        const grpc::Status status = stream->Finish();
+        require(status.ok() && complete && captions == 2,
+                "the live stream with captions completes: " + status.error_message());
+        service_windows += 2;
+    }
+
+    // A folded document is the same document: captions stay on the typed
+    // stream.
+    {
+        asrv1::TranscribeOptions folded = options_for("tiny.en");
+        folded.set_emit_document(true);
+        const StreamResult without = transcribe(captioning, folded, jfk);
+        folded.mutable_audio_captions()->set_max_tokens(16);
+        result = transcribe(captioning, folded, jfk);
+        require(result.status.ok() && without.status.ok() && result.documents == 1 &&
+                    result.audio_captions.size() == 1,
+                "emit_document and audio_captions together: " + result.status.error_message());
+        require(result.document.SerializeAsString() == without.document.SerializeAsString(),
+                "the Document is the one a request without audio_captions gets");
+        count(result);
+    }
+
+    // A caption model and a tagger on one stream: each hears the whole
+    // audio.
+    if (with_events) {
+        options = captioned;
+        options.mutable_audio_events();
+        result = transcribe(captioning, options, jfk);
+        require(result.status.ok() && result.audio_events.size() == 2 &&
+                    result.audio_captions.size() == 1 && result.complete_last,
+                "audio_events and audio_captions together: " + result.status.error_message());
+        require(result.audio_captions[0].SerializeAsString() == first.SerializeAsString() &&
+                    result.audio_events[0].tags(0).label() == "Speech" &&
+                    final_text(result) == final_text(plain),
+                "the two models do not disturb each other or the transcript");
+        require(result.complete.audio_event_summary().window_count() == 2 &&
+                    result.complete.audio_caption_summary().window_count() == 1,
+                "the trailer carries both summaries");
+        count(result);
+    }
+
+    // GetServiceInfo: the model, where it runs, what it hears, and what it
+    // is licensed as.
+    {
+        auto stub = asrv1::AsrService::NewStub(captioning);
+        grpc::ClientContext context;
+        asrv1::GetServiceInfoResponse info;
+        require(stub->GetServiceInfo(&context, {}, &info).ok() &&
+                    info.audio_models_size() == (with_events ? 2 : 1),
+                "GetServiceInfo lists the audio models");
+        const asrv1::AudioModelInfo& described = info.audio_models(info.audio_models_size() - 1);
+        require(described.id() == id &&
+                    described.task() == asrv1::AUDIO_MODEL_TASK_AUDIO_CAPTION &&
+                    described.stand_in() && described.window_ms() == 60000 &&
+                    described.sample_rate_hz() == 16000 && described.class_count() == 0 &&
+                    described.embedding_dimensions() == 0,
+                "id, task, the stand-in mark, the longest window and the rate the model hears");
+        require(on_tested_device(config, described.device()),
+                "the " + config.backend + " backend's caption model is on its device: " +
+                    described.device());
+        require(described.compute_nodes() > 0 &&
+                    described.compute_nodes_on_device() == described.compute_nodes(),
+                "every compute node is on the device");
+        require(described.weights_bytes() > 900'000'000 && described.compute_bytes() > 0,
+                "memory is reported");
+        require(described.license() == "Apache-2.0" && !described.non_commercial() &&
+                    described.source_url() == pin->source_url() &&
+                    described.weights_sha256() == pin->weights_sha256,
+                "licence, origin and hash are the pinned ones");
+        if (with_events) {
+            require(!info.audio_models(0).stand_in() && info.audio_models(0).host_bytes() == 0,
+                    "a model that is what it says is not marked as a stand-in");
+        }
+    }
+
+    const std::string metrics = http_get_metrics(metrics_port);
+    const auto windows_after = scrape_metric_value(metrics, "grpc_asr_audio_caption_windows_total");
+    const auto tokens_after = scrape_metric_value(metrics, "grpc_asr_audio_caption_tokens_total");
+    const auto off_device =
+        scrape_metric_value(metrics, "grpc_asr_audio_model_off_device_nodes_total");
+    const auto seconds =
+        scrape_metric_value(metrics, "grpc_asr_audio_caption_inference_seconds_total");
+    require(windows_after.has_value() && *windows_after == *windows_before + service_windows,
+            "grpc_asr_audio_caption_windows_total counts every caption the service wrote: " +
+                std::to_string(*windows_after - *windows_before) + " of " +
+                std::to_string(service_windows));
+    require(tokens_after.has_value() && *tokens_after == *tokens_before + service_tokens,
+            "grpc_asr_audio_caption_tokens_total counts every token the service wrote: " +
+                std::to_string(*tokens_after - *tokens_before) + " of " +
+                std::to_string(service_tokens));
+    require(off_device.has_value() && *off_device == 0.0,
+            "grpc_asr_audio_model_off_device_nodes_total stays 0");
+    require(seconds.has_value() && *seconds > 0.0,
+            "grpc_asr_audio_caption_inference_seconds_total moves");
+    server->Shutdown();
+    return true;
+}
+
 void verify_service_info(const std::shared_ptr<grpc::Channel>& channel, const asr::Config& config) {
     auto stub = asrv1::AsrService::NewStub(channel);
     grpc::ClientContext context;
@@ -4049,6 +4510,15 @@ int main() {
             }
             std::println("note: clap-htsat-unfused not provisioned; the audio embedding cases "
                          "were not run");
+        }
+        if (!verify_audio_captions(channel, config, pool, jfk, metrics.port())) {
+            const int missing = missing_model_input("no qwen3-asr-0.6b files under " +
+                                                    config.models_dir + "/audio");
+            if (missing != 77) {
+                return missing;
+            }
+            std::println("note: qwen3-asr-0.6b not provisioned; the audio caption cases were "
+                         "not run");
         }
         if (have_ffmpeg()) {
             verify_video(channel, sample);

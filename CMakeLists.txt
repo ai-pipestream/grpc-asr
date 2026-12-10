@@ -140,6 +140,45 @@ include(cmake/PatchGgmlOpenvino.cmake)
 include(streaming/cmake/PatchGgmlDepthwise.cmake)
 include(streaming/cmake/PatchParakeetContext.cmake)
 include(cmake/PatchParakeetPlacement.cmake)
+
+# llama.cpp runs the audio captioner (an audio encoder in front of a text
+# model), on the ggml whisper.cpp already brought: llama.cpp builds its own
+# ggml only when no `ggml` target exists, and this tag is the one the pinned
+# whisper.cpp pairs itself with (examples/talk-llama), so both carry the same
+# ggml. One ggml means one set of backends: the captioner runs on the device
+# Whisper runs on. Only the library and libmtmd (the audio front end) are
+# built; no server, no tools, no HTTP.
+set(GRPC_ASR_LLAMA_COMMIT d81235049384534c167caea52b85a694f6103d14)
+set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+set(LLAMA_SUBPROCESS OFF CACHE BOOL "" FORCE)
+set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(llama
+  GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git
+  GIT_TAG v0.6.0
+  GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(llama)
+# A tag can be moved; the commit cannot. A source tree without git metadata
+# (FETCHCONTENT_SOURCE_DIR_LLAMA pointing at an unpacked archive) is taken as
+# the builder's own choice.
+if(EXISTS "${llama_SOURCE_DIR}/.git")
+  execute_process(
+    COMMAND git -C "${llama_SOURCE_DIR}" rev-parse HEAD
+    OUTPUT_VARIABLE llama_head OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE llama_head_result)
+  if(NOT llama_head_result EQUAL 0 OR NOT llama_head STREQUAL GRPC_ASR_LLAMA_COMMIT)
+    message(FATAL_ERROR
+      "llama.cpp is at '${llama_head}', expected ${GRPC_ASR_LLAMA_COMMIT} (tag v0.6.0)")
+  endif()
+endif()
+include(cmake/PatchLlamaPlacement.cmake)
+include(cmake/PatchLlamaFixedGraphs.cmake)
+include(cmake/PatchLlamaBuild.cmake)
 option(GRPC_ASR_QUALIFY_MODELS "Require the full speech qualification model set" OFF)
 if(GRPC_ASR_QUALIFY_MODELS)
   set(MEDIA_TEST_MODEL "${PROJECT_SOURCE_DIR}/models/ggml-tiny.en.bin" CACHE FILEPATH "" FORCE)
@@ -246,6 +285,8 @@ add_library(asr_core STATIC
   src/engine/speaker_embedder.cpp
   src/engine/language_id_tagger.cpp
   src/engine/audio_embedder.cpp
+  src/engine/audio_caption_model.cpp
+  src/engine/audio_captioner.cpp
   src/engine/audio_models.cpp
   src/engine/openvino_devices.cpp
   src/engine/placement.cpp
@@ -266,7 +307,9 @@ target_compile_definitions(asr_core PRIVATE GRPC_ASR_VERSION="${PROJECT_VERSION}
 # parakeet.cpp (cmake/PatchParakeetPlacement.cmake).
 target_link_libraries(asr_core
   PUBLIC asr_proto whisper parakeet Threads::Threads OpenSSL::Crypto CURL::libcurl
-  PRIVATE asr_flags)
+  PRIVATE asr_flags llama mtmd)
+# llama-ext.h: llama.cpp's own account of where a model's bytes are.
+target_include_directories(asr_core SYSTEM PRIVATE "${llama_SOURCE_DIR}/src")
 if(GRPC_ASR_OPENVINO)
   target_compile_definitions(asr_core PRIVATE GRPC_ASR_OPENVINO_BUILD)
   target_link_libraries(asr_core PRIVATE openvino::runtime)
@@ -305,6 +348,8 @@ if(BUILD_TESTING)
     language-id-tagger-test
     audio-embedding-model-test
     audio-embedder-test
+    audio-caption-model-test
+    audio-captioner-test
     audio-at-rate-test
     audio-model-catalog-test
     document-fold-test
@@ -359,7 +404,7 @@ if(BUILD_TESTING)
   set_tests_properties(transcriber-test video-demux-test asr-service-test
     placement-test openvino-q5-0-test openvino-full-test audio-event-model-test
     torch-checkpoint-test speaker-embedding-model-test language-id-model-test
-    audio-embedding-model-test audio-at-rate-test PROPERTIES
+    audio-embedding-model-test audio-at-rate-test audio-caption-model-test PROPERTIES
     SKIP_RETURN_CODE 77
     ENVIRONMENT "${GRPC_ASR_MODEL_TEST_ENVIRONMENT}")
   # Each audio model on the build's own device, from the same binary: its
@@ -370,7 +415,7 @@ if(BUILD_TESTING)
   # CUDA build on a host with the driver it is CUDA device 0, and the test
   # fails, not skips, when that device is gone.
   foreach(model_test IN ITEMS audio-event-model speaker-embedding-model language-id-model
-      audio-embedding-model)
+      audio-embedding-model audio-caption-model)
     if(GRPC_ASR_OPENVINO)
       add_test(NAME ${model_test}-openvino-test COMMAND ${model_test}-test)
       set_tests_properties(${model_test}-openvino-test PROPERTIES
@@ -433,7 +478,8 @@ if(BUILD_TESTING)
     audio-event-model-test audio-event-tagger-test
     speaker-embedding-model-test speaker-embedder-test
     language-id-model-test language-id-tagger-test
-    audio-embedding-model-test audio-embedder-test)
+    audio-embedding-model-test audio-embedder-test
+    audio-caption-model-test audio-captioner-test)
   if(GRPC_ASR_CUDA AND NOT GRPC_ASR_CUDA_DRIVER)
     set_tests_properties(transcriber-test asr-service-test model-discovery-test remote-engine-test
       placement-test openvino-q5-0-test openvino-full-test

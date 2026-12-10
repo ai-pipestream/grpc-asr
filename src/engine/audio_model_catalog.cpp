@@ -46,7 +46,27 @@ namespace {
 // (model card of laion/clap-htsat-unfused), trained on LAION-Audio-630K.
 // The file is a PyTorch checkpoint, read as data only; it also holds the
 // text tower, which this build does not load.
-constexpr std::array<AudioModelCatalogEntry, 7> kCatalog{{
+//
+// Qwen3-Omni-30B-A3B-Captioner (Alibaba Qwen; the model family is described
+// in the publisher's "Qwen3-Omni Technical Report"): Qwen's audio encoder
+// in front of the Qwen3 30B-A3B text model, fine-tuned to describe audio in
+// words. The publisher's repository holds the weights as safetensors for
+// PyTorch; the runtime here is llama.cpp, which reads GGUF, and the
+// publisher has released no GGUF of this model. The pin is therefore a
+// conversion made by a third party with llama.cpp's own converter
+// (presencesw/Qwen3-Omni-30B-A3B-Captioner-GGUF: the text model at 4 bits,
+// Q4_K_M, and the audio encoder with its projection, which llama.cpp calls
+// the mmproj and which is the entry's head file). Licence Apache-2.0: the
+// publisher's model card names it (license_name: apache-2.0) and the
+// conversion's card repeats it. About 21 GiB on a device.
+//
+// Qwen3-ASR-0.6B (Alibaba Qwen), as converted and published by ggml-org
+// (ggml-org/Qwen3-ASR-0.6B-GGUF, Apache-2.0): the same construction at a
+// small fraction of the size, trained to write what is spoken. It is here
+// as the stand-in of the caption task (AudioModelCatalogEntry::stand_in): what the
+// tests run, and what proves the caption runtime on a device the captioner
+// does not fit.
+constexpr std::array<AudioModelCatalogEntry, 9> kCatalog{{
     {
         .id = "ced-tiny",
         .task = AudioModelTask::kEventTags,
@@ -151,6 +171,37 @@ constexpr std::array<AudioModelCatalogEntry, 7> kCatalog{{
         .license = "Apache-2.0",
         .non_commercial = false,
         .training_data = "LAION-Audio-630K",
+    },
+    {
+        .id = "qwen3-omni-captioner",
+        .task = AudioModelTask::kAudioCaption,
+        .repository = "presencesw/Qwen3-Omni-30B-A3B-Captioner-GGUF",
+        .revision = "99db9183f4063d8664eb2124f3a1a26590a4ac94",
+        .weights_file = "Qwen3-Omni-30B-A3B-Captioner-Q4_K_M.gguf",
+        .weights_sha256 = "f6b443caefee34c82edc51278bbd410ad58146baf6fca53d09035322300034cf",
+        .config_file = "",
+        .config_sha256 = "",
+        .head_file = "mmproj-Qwen3-Omni-30B-A3B-Captioner-BF16.gguf",
+        .head_sha256 = "81d4d92662eb7f387f09b0a6679e945bf61dd0f2ef5ab8d36be6cc9580bb6252",
+        .license = "Apache-2.0",
+        .non_commercial = false,
+        .training_data = "not stated by the publisher",
+    },
+    {
+        .id = "qwen3-asr-0.6b",
+        .task = AudioModelTask::kAudioCaption,
+        .repository = "ggml-org/Qwen3-ASR-0.6B-GGUF",
+        .revision = "b98bf4381df3b400b929dcaff0dc83b6dafe221b",
+        .weights_file = "Qwen3-ASR-0.6B-Q8_0.gguf",
+        .weights_sha256 = "05c9e10cecb37f6fc0cac0e786195dba82f12c15021f0b8a09473dbf3b6f090d",
+        .config_file = "",
+        .config_sha256 = "",
+        .head_file = "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+        .head_sha256 = "3b5e371a03e7d14bc1b5a66f38ff3c5eec3a99b3f96deb72b3814da9adafb16d",
+        .license = "Apache-2.0",
+        .non_commercial = false,
+        .training_data = "not stated by the publisher",
+        .stand_in = true,
     },
 }};
 

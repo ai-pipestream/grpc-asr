@@ -7,6 +7,7 @@
 
 #include "ai/pipestream/asr/v1/asr_service.pb.h"
 #include "config.h"
+#include "engine/audio_caption_model.h"
 #include "engine/audio_embedding_model.h"
 #include "engine/audio_event_model.h"
 #include "engine/audio_model_catalog.h"
@@ -26,7 +27,8 @@ class AudioModels {
   public:
     // Loads config.audio_event_models, then
     // config.speaker_embedding_models, then config.language_id_models, then
-    // config.audio_embedding_models, each in order. `pool` names the device; it must outlive this object.
+    // config.audio_embedding_models, then config.audio_caption_models, each
+    // in order. `pool` names the device; it must outlive this object.
     AudioModels(const Config& config, const ModelPool& pool);
     ~AudioModels();
 
@@ -63,6 +65,13 @@ class AudioModels {
     // "clap-htsat-unfused" for messages; empty when none is loaded.
     std::string embedding_model_ids() const;
 
+    // The loaded audio caption model called `id`, or the first configured
+    // one when `id` is empty. nullptr when there is no such model.
+    AudioCaptionModel* caption_model(std::string_view id) const;
+
+    // "qwen3-omni-captioner" for messages; empty when none is loaded.
+    std::string caption_model_ids() const;
+
     // One AudioModelInfo per loaded model, in configuration order.
     void describe(ai::pipestream::asr::v1::GetServiceInfoResponse* response) const;
 
@@ -76,6 +85,7 @@ class AudioModels {
     std::vector<Loaded<SpeakerEmbeddingModel>> speaker_models_;
     std::vector<Loaded<LanguageIdModel>> language_models_;
     std::vector<Loaded<AudioEmbeddingModel>> embedding_models_;
+    std::vector<Loaded<AudioCaptionModel>> caption_models_;
 };
 
 }  // namespace asr::engine

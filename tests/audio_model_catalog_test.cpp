@@ -90,6 +90,21 @@ void verify_catalogue() {
             "the spoken language models are listed");
     require(asr::engine::audio_model_ids(AudioModelTask::kAudioEmbedding) == "clap-htsat-unfused",
             "the audio embedding models are listed");
+    require(asr::engine::audio_model_ids(AudioModelTask::kAudioCaption) ==
+                "qwen3-omni-captioner, qwen3-asr-0.6b",
+            "the audio caption models are listed");
+    // A stand-in is marked, and only the small caption model is one.
+    for (const AudioModelCatalogEntry& entry : audio_model_catalog()) {
+        require(entry.stand_in == (entry.id == "qwen3-asr-0.6b"),
+                std::string(entry.id) + ": the stand-in mark");
+        // A caption model is two GGUF files: the text model and the audio
+        // encoder with its projection.
+        if (entry.task == AudioModelTask::kAudioCaption) {
+            require(entry.weights_file.ends_with(".gguf") && entry.head_file.ends_with(".gguf") &&
+                        entry.head_file.starts_with("mmproj-") && entry.config_file.empty(),
+                    std::string(entry.id) + " pins a text model and an audio encoder");
+        }
+    }
 }
 
 // The "pin a|b|c..." lines of the script, split on '|'.
@@ -124,7 +139,7 @@ void verify_script(const std::string& path) {
         const AudioModelCatalogEntry& entry = catalogue[i];
         const std::vector<std::string>& pin = pins[i];
         const std::string id(entry.id);
-        require(pin.size() == 12, id + ": the script's pin has twelve fields");
+        require(pin.size() == 13, id + ": the script's pin has thirteen fields");
         const auto same = [&](size_t field, std::string_view expected, const char* what) {
             require(pin[field] == expected, id + ": the script's " + what + " is '" + pin[field] +
                                                 "', the catalogue's '" + std::string(expected) +
@@ -141,6 +156,7 @@ void verify_script(const std::string& path) {
         same(8, entry.head_sha256, "head SHA-256");
         same(9, entry.license, "licence");
         same(10, entry.non_commercial ? "true" : "false", "non-commercial mark");
+        same(12, entry.stand_in ? "true" : "false", "stand-in mark");
     }
     // The script asks before it downloads, and has a separate flag for a
     // non-commercial licence.

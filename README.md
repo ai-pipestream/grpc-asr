@@ -198,6 +198,25 @@ out than the media states (`SHORTER_THAN_DECLARED`, with both lengths).
   transcript's audio stays what it was. `TranscriptComplete` carries an
   `AudioEmbeddingSummary` (window count, dimensions, hop, and the rate the
   model heard). The refusals are those of `audio_events`.
+- **Audio captions (`TranscribeOptions.audio_captions`):** a description in
+  words of every stretch of the audio (who speaks and how, what else is
+  heard, what the place sounds like), from an audio caption model the
+  server loaded, see [Audio models](#audio-models) and
+  [Audio captions](#audio-captions). The audio is cut into windows of
+  `window_ms` (30 s by default, 5 to 60 s) that tile it, and each
+  `AudioCaptionWindow` (`start_ms`, `end_ms`, `text`, `prompt_tokens`,
+  `generated_tokens`, `truncated`, `channel` under
+  `CHANNEL_MODE_PER_CHANNEL`) leaves as soon as it is written, in time
+  order, while the upload is still in flight. A caption takes seconds, so
+  it is written on a thread of its own and the transcript does not wait
+  for it; the transcription is held back only once it is a whole window
+  ahead of the captions. `max_tokens` (512 by default, 16 to 1024) bounds a
+  caption; one that reaches it is marked `truncated`. A last stretch under
+  one second gets no caption. `TranscriptComplete` carries an
+  `AudioCaptionSummary` (caption count, audio described, the window and
+  limit used, tokens written, captions cut short). The refusals are those
+  of `audio_events`. Captions are off unless the operator named a caption
+  model; the model is large, see below.
 - **Speaker diarization (`diarize`):** asks the decoder for speaker turns;
   mono/mixdown segments carry stream-local `speaker_id` (`S1`, `S2`, ...). A
   model without speaker-turn training never predicts a turn, so everything
@@ -385,6 +404,7 @@ picks a subset, unset discovers all.
 | `GRPC_ASR_SPEAKER_EMBEDDING_MODELS` | *(empty, off)* | comma list of speaker embedding models to load beside Whisper (`ecapa-voxceleb`), on the same device; the first is the default of `TranscribeOptions.speaker_embeddings`. Same rules as `GRPC_ASR_AUDIO_EVENT_MODELS` |
 | `GRPC_ASR_LANGUAGE_ID_MODELS` | *(empty, off)* | comma list of spoken language models to load beside Whisper (`voxlingua107-ecapa`), on the same device; the first is the default of `TranscribeOptions.language_id`. Same rules as `GRPC_ASR_AUDIO_EVENT_MODELS` |
 | `GRPC_ASR_AUDIO_EMBEDDING_MODELS` | *(empty, off)* | comma list of audio embedding models to load beside Whisper (`clap-htsat-unfused`), on the same device; the first is the default of `TranscribeOptions.audio_embeddings`. Same rules as `GRPC_ASR_AUDIO_EVENT_MODELS` |
+| `GRPC_ASR_AUDIO_CAPTION_MODELS` | *(empty, off)* | comma list of audio caption models to load beside Whisper (`qwen3-omni-captioner`, about 21 GiB on the device; `qwen3-asr-0.6b`, the small stand-in), on the same device; the first is the default of `TranscribeOptions.audio_captions`. Same rules as `GRPC_ASR_AUDIO_EVENT_MODELS`, and one more: a caption model is refused at startup with `GRPC_ASR_BACKEND=openvino`, see [Audio captions](#audio-captions) |
 | `GRPC_ASR_CONCURRENCY` | `2` | whisper states per model (concurrent transcriptions) |
 | `GRPC_ASR_WARMUP` | `1` | run a 1 s digital-silence inference pass on every pooled whisper state before listening (`0` disables); warmup failures exit non-zero at startup. `0` is refused with `GRPC_ASR_BACKEND=cuda`, with `GRPC_ASR_BACKEND=metal` and with `GRPC_ASR_OPENVINO_MODE=full`, whose placement checks run on this pass |
 | `GRPC_ASR_QUEUE_TIMEOUT_SECONDS` | `1800` | how long a stream waits for a free whisper state before `RESOURCE_EXHAUSTED`; `0` waits as long as the client does |
@@ -426,7 +446,11 @@ HTTP/1.1 listener serving Prometheus text exposition at `GET /metrics`:
   `grpc_asr_language_id_inference_seconds_total` (the same for spoken
   language identification), `grpc_asr_audio_embedding_windows_total` and
   `grpc_asr_audio_embedding_inference_seconds_total` (the same for audio
-  embeddings).
+  embeddings), `grpc_asr_audio_caption_windows_total`,
+  `grpc_asr_audio_caption_inference_seconds_total` and
+  `grpc_asr_audio_caption_tokens_total` (captions written, the wall time
+  they took and the tokens they hold; tokens over seconds is the caption
+  model's speed).
 - **Active streams & resident media bytes:** `grpc_asr_streams_active`,
   `grpc_asr_upload_bytes_resident`, `grpc_asr_memfd_bytes_resident`.
 - **Latency, throughput & windowing:** `grpc_asr_first_segment_seconds{model,path}`
@@ -461,7 +485,10 @@ named in `GRPC_ASR_LANGUAGE_ID_MODELS`) runs SpeechBrain's VoxLingua107
 classifier on the same kind of encoder. General audio embeddings
 (`TranscribeOptions.audio_embeddings`, models named in
 `GRPC_ASR_AUDIO_EMBEDDING_MODELS`) run the audio tower of LAION's CLAP,
-which hears a decode of its own at 48 kHz:
+which hears a decode of its own at 48 kHz. Audio captions
+(`TranscribeOptions.audio_captions`, models named in
+`GRPC_ASR_AUDIO_CAPTION_MODELS`) run Qwen's audio captioner, which is not
+small and has a section of its own, [Audio captions](#audio-captions):
 
 | Model | Produces | Parameters | Weights | Licence | Trained on |
 |---|---|---|---|---|---|
@@ -472,6 +499,8 @@ which hears a decode of its own at 48 kHz:
 | `ecapa-voxceleb` | speaker embedding, 192 values per 3 s | 21 M | 83 MB | Apache-2.0 | VoxCeleb1 and VoxCeleb2 |
 | `voxlingua107-ecapa` | spoken language, 107 languages per 3 s | 21 M | 85 MB in three files | Apache-2.0 | VoxLingua107 |
 | `clap-htsat-unfused` | audio embedding, 512 values per 10 s of 48 kHz audio | 28 M loaded (audio tower) | 615 MB (the file also holds the text tower) | Apache-2.0 | LAION-Audio-630K |
+| `qwen3-omni-captioner` | a description in words per window of up to 60 s | 31.7 B | 20.8 GB in two files (4-bit text model, audio encoder) | Apache-2.0 | not stated by the publisher |
+| `qwen3-asr-0.6b` | stand-in for the caption task: writes what is spoken | under 1 B | 1.0 GB in two files | Apache-2.0 | not stated by the publisher |
 
 `voxlingua107-ecapa` was trained on 6628 hours of speech cut from YouTube
 videos, sampled at 16 kHz, and its publisher reports an error rate of 6.7%
@@ -513,6 +542,7 @@ scripts/fetch-audio-models.sh ced-base ./models   # shows the licence, asks for 
 scripts/fetch-audio-models.sh ecapa-voxceleb ./models
 scripts/fetch-audio-models.sh voxlingua107-ecapa ./models
 scripts/fetch-audio-models.sh clap-htsat-unfused ./models
+scripts/fetch-audio-models.sh qwen3-omni-captioner ./models   # 20.8 GB, opt-in
 GRPC_ASR_MODELS_DIR=./models GRPC_ASR_AUDIO_EVENT_MODELS=ced-base \
   GRPC_ASR_SPEAKER_EMBEDDING_MODELS=ecapa-voxceleb \
   GRPC_ASR_LANGUAGE_ID_MODELS=voxlingua107-ecapa \
@@ -556,7 +586,8 @@ reads) run on the CPU, as Whisper's mel front end does.
 `scripts/test/gpu-placement-cuda-test.sh` and
 `scripts/test/gpu-placement-test.sh` check all of this on a GPU host when
 `GRPC_ASR_AUDIO_EVENT_MODELS`, `GRPC_ASR_SPEAKER_EMBEDDING_MODELS`,
-`GRPC_ASR_LANGUAGE_ID_MODELS` or `GRPC_ASR_AUDIO_EMBEDDING_MODELS` is set.
+`GRPC_ASR_LANGUAGE_ID_MODELS`, `GRPC_ASR_AUDIO_EMBEDDING_MODELS` or
+`GRPC_ASR_AUDIO_CAPTION_MODELS` is set.
 The outputs themselves are checked on the device against a PyTorch
 reference by `audio-event-model-cuda-test`,
 `speaker-embedding-model-cuda-test`, `language-id-model-cuda-test` and
@@ -568,6 +599,88 @@ CPU device in image builds, `GRPC_ASR_TEST_OPENVINO_DEVICE=GPU` on a host
 with the card). A GPU computes these networks in 16-bit floats, so an
 embedding there is the reference's to a cosine of 0.9999, not to the last
 digit; on the CPU backend it is the reference's to 0.0005 per value.
+
+### Audio captions
+
+`qwen3-omni-captioner` is Qwen3-Omni-30B-A3B-Captioner: Qwen's audio
+encoder in front of a 30-billion-parameter text model, trained to describe
+what it hears. The publisher's card says it takes audio alone, with no
+instruction, and advises clips of 30 s or less, which is why 30 s is the
+default window. It is opt-in in every sense: off unless named in
+`GRPC_ASR_AUDIO_CAPTION_MODELS`, downloaded by the operator like the other
+audio models, and far larger than they are. At 4 bits per weight the text
+model is 17.3 GiB and the audio encoder 2.1 GiB, about 21 GiB on the device
+with its working memory, beside whatever Whisper holds. A device without
+that much room stops the server at startup, with the model named; nothing
+is moved to the CPU or to a second device.
+
+It does not run as one of this service's own ggml graphs. The model is a
+text model with an audio front end, which is what llama.cpp runs, so the
+build fetches llama.cpp (tag v0.6.0, the release the pinned whisper.cpp
+pairs itself with) and links its library and its audio front end (libmtmd)
+into the server, on the one ggml whisper.cpp brought. No second process and
+no HTTP: a window's samples go to the model in memory and its words come
+back on the typed stream. The weights are GGUF files, the format llama.cpp
+reads. The publisher has released the model as PyTorch safetensors only, so
+the catalogue pins a conversion made by a third party with llama.cpp's
+converter (`presencesw/Qwen3-Omni-30B-A3B-Captioner-GGUF`), by revision and
+SHA-256 like every other pin.
+
+Placement follows the rule of the other models, with no exception. Left
+alone, llama.cpp keeps a text model's token table in host memory and looks
+each step's tokens up there, and it reads a score for every token of the
+vocabulary back to the host to choose the next one. This build does
+neither: the token table is loaded onto the device with the rest of the
+weights (a one-line patch at fetch time, `cmake/PatchLlamaPlacement.cmake`),
+and the next token is chosen by an argmax at the end of the step's graph.
+llama.cpp would still copy the row of scores behind that choice to the host
+in every step; the same patch file stops that, so a step sends one token id
+to the device and gets one back. The warmup at
+startup fails on any node off the device, and on a token chosen in host
+memory:
+
+```text
+grpc-asr audio model loaded: qwen3-asr-0.6b (audio captions, a stand-in that writes what is spoken) on CPU; weights 966.2 MiB and working memory 480.0 MiB on the device, 0.0 MiB in host memory; compute nodes on the device: 4390/4390
+```
+
+**Backends.** `cuda`, `openvino` and `cpu` run a caption model. OpenVINO
+needs the model built differently. ggml's OpenVINO backend translates a
+graph once, compiles it for the device with its own copy of the weights,
+and runs that for every later graph of the same size. llama.cpp builds a
+different graph for a step of tokens, a step of audio, and a step that asks
+for a token or not, and its audio front end builds one per audio length.
+Under `GRPC_ASR_BACKEND=openvino` the build therefore gives each of the two
+one fixed graph (`cmake/PatchLlamaFixedGraphs.cmake`): the text model takes
+tokens and audio rows through the same input and chooses a token in every
+step, and the audio encoder always computes a whole 8 s of chunks, with the
+padded ones masked out of the attention, and returns the tokens of the real
+ones. One compiled text model and one compiled encoder, whatever the window
+lengths. The backend itself gets the argmax it lacked and two shape rules
+(`cmake/PatchGgmlOpenvino.cmake`, edit 4). With a caption model loaded the
+backend also keeps the text model's attention cache at one size, and runs
+one graph at a time on the device, Whisper's included (edit 5; without
+these the Arc B70 lost card memory with every caption, and a request with
+several caption windows could stop for good in the GPU driver), so
+transcriptions do not overlap on the device in such a server. The placement
+rule is the same
+as on CUDA: every node on the device, the token choice included, or the
+server does not start.
+
+**The stand-in.** `qwen3-asr-0.6b` is Qwen3-ASR-0.6B as converted and
+published by ggml-org: the same construction (the same audio front end in
+llama.cpp, a Qwen3 text model) at a small fraction of the size. It is what the
+tests run and what proves the caption runtime on a card the captioner does
+not fit. It writes the words that are spoken, not a description, so it is
+marked wherever it appears: `stand-in` in `scripts/fetch-audio-models.sh
+--list` and in its prompt, in the startup log, and
+`AudioModelInfo.stand_in`. Do not serve it as a captioner.
+
+**What has been run.** The runtime, the stream and the stand-in are tested
+on the CPU backend (`audio-caption-model-test`, `audio-captioner-test`,
+`asr-service-test`). `qwen3-omni-captioner` itself has not been run by this
+project yet: no machine it was built on had 21 GiB free on one CUDA device.
+Its pin states which bytes the server will load, not that they have been
+seen to work.
 
 ## Docker
 

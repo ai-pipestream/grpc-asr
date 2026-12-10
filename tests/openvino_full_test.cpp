@@ -33,11 +33,23 @@
 // must hear the same thing from both models. (On the Arc B70 a boot from
 // OpenVINO's weightless cache did not: the third edit of the patch.)
 //
+// Last, when the small caption model is provisioned
+// (audio/qwen3-asr-0.6b beside the Whisper model), a child process
+// runs Whisper and the caption model on the device at the same moment, the
+// way a request with several caption windows has them: its captions are
+// written on a worker thread while Whisper decodes the audio that follows.
+// On the Arc B70 the two stopped for good inside the Intel GPU driver, each
+// in an OpenVINO infer call, until graph runs were made to go one at a time
+// in a process with a text model (the fifth edit of the patch). The child
+// has a time limit: a stall fails the test instead of hanging it.
+//
 // The full-mode case needs GRPC_ASR_TEST_MODEL, GRPC_ASR_TEST_SAMPLE and the
 // chosen OpenVINO device, and skips with 77 without them.
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -45,10 +57,12 @@
 #include <fstream>
 #include <print>
 #include <spawn.h>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -61,6 +75,9 @@ extern char** environ;
 
 #include "common-ggml.h"
 #include "config.h"
+#include "engine/audio_caption_model.h"
+#include "engine/audio_model_catalog.h"
+#include "engine/audio_models.h"
 #include "engine/model_pool.h"
 #include "engine/openvino_devices.h"
 #include "fixture.h"
@@ -486,12 +503,142 @@ void verify_two_boots() {
     std::filesystem::remove_all(work);
 }
 
+// --- Whisper and a caption model on the device at the same moment -----------
+
+constexpr const char* kBesideVariable = "GRPC_ASR_OPENVINO_FULL_TEST_BESIDE";
+constexpr const char* kCaptionModel = "qwen3-asr-0.6b";
+constexpr int kBesideCaptions = 8;
+// Seconds the child may take. On OpenVINO's CPU device with four cores it
+// needs about a third of this; on the card, a few seconds.
+constexpr int kBesideSeconds = 180;
+
+bool caption_model_provisioned(const std::string& models_dir) {
+    const asr::engine::AudioModelCatalogEntry* pin = asr::engine::find_audio_model(kCaptionModel);
+    require(pin != nullptr, "the small caption model is in the catalogue");
+    const std::string dir = asr::engine::audio_model_dir(models_dir, kCaptionModel);
+    return std::filesystem::exists(dir + "/" + std::string(pin->weights_file)) &&
+           std::filesystem::exists(dir + "/" + std::string(pin->head_file));
+}
+
+// The child: one pool, one caption model, both at work until the captions
+// are written. Returns 0 when every caption and every transcription came
+// back; a stall never returns, which is what the parent's limit is for.
+int captions_beside_whisper() {
+    const char* model = env_or_null("GRPC_ASR_TEST_MODEL");
+    const char* sample = env_or_null("GRPC_ASR_TEST_SAMPLE");
+    const char* device = env_or_null("GRPC_ASR_TEST_OPENVINO_DEVICE");
+    require(model != nullptr && sample != nullptr, "the child is given its model and sample");
+    const std::vector<float> samples = pcm_from_wav(slurp(sample));
+
+    Config config;
+    config.models_dir = std::filesystem::path(model).parent_path().string();
+    config.models = {model_name_of(model)};
+    config.backend = "openvino";
+    config.openvino_mode = "full";
+    config.openvino_device = device != nullptr ? device : "CPU";
+    config.concurrency = 1;
+    config.audio_caption_models = {kCaptionModel};
+
+    ModelPool pool(config);
+    asr::engine::AudioModels audio_models(config, pool);
+    asr::engine::AudioCaptionModel* captioner = audio_models.caption_model("");
+    require(captioner != nullptr, "the caption model loaded beside Whisper");
+
+    std::atomic<bool> captions_done{false};
+    std::atomic<int> transcriptions{0};
+    std::string whisper_failure;
+    std::thread whisper([&] {
+        try {
+            while (!captions_done.load()) {
+                const std::string heard = transcribe(pool, config.models.front(), samples, 1);
+                if (heard.find("ask not what your country can do for you") == std::string::npos) {
+                    throw std::runtime_error("FAIL: Whisper beside captions heard: " + heard);
+                }
+                transcriptions.fetch_add(1);
+            }
+        } catch (const std::exception& error) {
+            whisper_failure = error.what();
+        }
+    });
+    // Windows of 5 s, as a caption request cuts them, from two places in the
+    // recording.
+    const size_t window = 5 * 16000;
+    int tokens = 0;
+    std::string caption_failure;
+    try {
+        for (int i = 0; i < kBesideCaptions; i++) {
+            const size_t start = (i % 2 == 0) ? 0 : samples.size() - window;
+            const asr::engine::AudioCaption caption =
+                captioner->caption(std::span<const float>(samples).subspan(start, window), 64);
+            require(caption.generated_tokens > 0, "a caption beside Whisper has text");
+            tokens += static_cast<int>(caption.generated_tokens);
+        }
+    } catch (const std::exception& error) {
+        caption_failure = error.what();
+    }
+    captions_done.store(true);
+    whisper.join();
+    require(caption_failure.empty(), "captions beside Whisper: " + caption_failure);
+    require(whisper_failure.empty(), "Whisper beside captions: " + whisper_failure);
+    require(transcriptions.load() >= 2, "Whisper transcribed while the captions were written");
+    require(pool.off_device_nodes() == 0 && captioner->off_device_nodes() == 0,
+            "no node left the device while both were at work");
+    std::println("captions beside Whisper on OpenVINO {}: {} captions ({} tokens) and {} "
+                 "transcriptions, at the same time",
+                 config.openvino_device, kBesideCaptions, tokens, transcriptions.load());
+    return 0;
+}
+
+// Runs the child under its time limit. A child that is still there at the
+// limit is killed and the test fails.
+void verify_captions_beside_whisper() {
+    std::vector<std::string> variables;
+    for (char** variable = environ; *variable != nullptr; variable++) {
+        variables.emplace_back(*variable);
+    }
+    variables.push_back(std::string(kBesideVariable) + "=1");
+    std::vector<char*> envp;
+    for (std::string& variable : variables) {
+        envp.push_back(variable.data());
+    }
+    envp.push_back(nullptr);
+    char self[] = "/proc/self/exe";
+    char* argv[] = {self, nullptr};
+    pid_t child = 0;
+    require(posix_spawn(&child, self, nullptr, nullptr, argv, envp.data()) == 0,
+            "the captions-beside-Whisper process starts");
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(kBesideSeconds);
+    int status = 0;
+    for (;;) {
+        const pid_t ended = waitpid(child, &status, WNOHANG);
+        require(ended == 0 || ended == child, "the captions-beside-Whisper process is awaited");
+        if (ended == child) {
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= limit) {
+            kill(child, SIGKILL);
+            waitpid(child, &status, 0);
+            require(false, "Whisper and the caption model at work together did not finish in " +
+                               std::to_string(kBesideSeconds) +
+                               " s: stalled on the device (on the Arc B70, two graph runs inside "
+                               "the GPU plugin at once)");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "Whisper and the caption model work at the same time (wait status " +
+                std::to_string(status) + ")");
+}
+
 }  // namespace
 
 int main() {
     try {
         if (const char* report = env_or_null(kBootReportVariable)) {
             return boot_once(report);
+        }
+        if (env_or_null(kBesideVariable) != nullptr) {
+            return captions_beside_whisper();
         }
         if (!asr::engine::openvino_built()) {
             verify_refused_without_openvino();
@@ -537,6 +684,13 @@ int main() {
         verify_full_graph(quantized_dir.string(), "tiny.en-q5_0", GGML_FTYPE_MOSTLY_Q5_0, wav,
                           device);
         std::filesystem::remove_all(quantized_dir);
+
+        if (caption_model_provisioned(model_path.parent_path().string())) {
+            verify_captions_beside_whisper();
+        } else {
+            std::println("note: {} not provisioned; the captions-beside-Whisper case did not run",
+                         kCaptionModel);
+        }
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());
         return 1;

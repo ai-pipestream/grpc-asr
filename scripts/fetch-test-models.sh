@@ -29,3 +29,7 @@ fetch ggml-parakeet-tdt-0.6b-v3-q8_0.bin https://huggingface.co/ggml-org/parakee
 # And the audio embedding tests run LAION's CLAP (Apache-2.0): one 586 MiB
 # file, of which the server reads the audio tower.
 "$(dirname "$0")/fetch-audio-models.sh" --accept-license clap-htsat-unfused "$destination"
+# And the audio caption tests run Qwen3-ASR-0.6B as converted by ggml-org
+# (Apache-2.0), the catalogue's stand-in for the captioner: two files, 972
+# MiB together. The captioner itself (about 20 GiB) is never fetched here.
+"$(dirname "$0")/fetch-audio-models.sh" --accept-license qwen3-asr-0.6b "$destination"

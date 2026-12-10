@@ -145,6 +145,9 @@ void metrics_record_speaker_embedding_window(uint64_t duration_ns);
 void metrics_record_language_id_window(uint64_t duration_ns);
 // One window embedded by an audio embedding model, with its wall time.
 void metrics_record_audio_embedding_window(uint64_t duration_ns);
+// One window described by an audio caption model, with its wall time
+// (waiting for the model included) and the tokens the model wrote.
+void metrics_record_audio_caption_window(uint64_t duration_ns, uint64_t tokens);
 
 // Stream, resident-memory, latency, RTF, and child-process hooks.
 void metrics_inc_streams_active();

@@ -219,6 +219,25 @@ message TranscribeOptions {
   // options are out of range. Not available with `remote`, which decodes
   // no audio here (INVALID_ARGUMENT).
   AudioEmbeddingOptions audio_embeddings = 26;
+
+  // Write a description in words of what is heard in every stretch of the
+  // audio (who speaks and how, sounds, music, the setting), beside the
+  // transcript. Setting this message turns it on: the server runs an audio
+  // caption model over the media's audio and emits one AudioCaptionWindow
+  // per stretch, then an AudioCaptionSummary on the trailer.
+  //
+  // A caption model is an audio encoder in front of a text model and is far
+  // larger and slower than every other model here: a caption takes seconds
+  // on a GPU. Captions are therefore written on a thread of their own and
+  // do not hold back the transcript; a caption arrives among the segments
+  // whenever it is written, and the trailer waits for the last one.
+  //
+  // Requires an audio caption model on the server
+  // (GetServiceInfoResponse.audio_models); FAILED_PRECONDITION when none is
+  // loaded, INVALID_ARGUMENT when the named model is not loaded or the
+  // options are out of range. Not available with `remote`, which decodes
+  // no audio here (INVALID_ARGUMENT).
+  AudioCaptionOptions audio_captions = 27;
 }
 
 // What to tag and how much of it to report. Every field has a server
@@ -284,6 +303,25 @@ message AudioEmbeddingOptions {
   // finer time resolution at the cost of one inference per hop. From 1000
   // to the window length; anything else fails with INVALID_ARGUMENT.
   uint32 hop_ms = 2;
+}
+
+// Which model describes the audio and how much it may write. Every field
+// has a server default, so an empty message is a complete request.
+message AudioCaptionOptions {
+  // Audio caption model id, e.g. "qwen3-omni-captioner". Empty means the
+  // first model in the server's GRPC_ASR_AUDIO_CAPTION_MODELS list. An id
+  // the server did not load fails with INVALID_ARGUMENT, never a download.
+  string model = 1;
+  // Length of the stretch one caption describes, in milliseconds. Zero
+  // means 30000, which the publisher of the captioner recommends as the
+  // most: a longer stretch is described in less detail. From 5000 to
+  // 60000; anything else fails with INVALID_ARGUMENT.
+  uint32 window_ms = 2;
+  // The most tokens one caption may run to. Zero means 512. A caption the
+  // model had not finished by then is sent as far as it got, with
+  // AudioCaptionWindow.truncated set. From 16 to 1024; anything else fails
+  // with INVALID_ARGUMENT.
+  uint32 max_tokens = 3;
 }
 
 // Decoder settings for the local whisper.cpp engine.
@@ -648,7 +686,46 @@ message TranscribeResponse {
     // TranscribeOptions.audio_embeddings was set. Windows arrive as the
     // audio is decoded, in time order per channel.
     AudioEmbeddingWindow audio_embedding = 10;
+    // A description of one stretch of the audio, only when
+    // TranscribeOptions.audio_captions was set. Captions arrive in time
+    // order per channel, each when it is written: usually after the
+    // segments of its stretch, which is not promised.
+    AudioCaptionWindow audio_caption = 11;
   }
+}
+
+// A description in words of one stretch of audio, written by an audio
+// caption model that heard the stretch and nothing else: not the stretch
+// before it, not the transcript, no instruction.
+//
+// The text is the model's own and is not checked against anything. It can
+// be wrong about what it hears, and it is not a transcript: a model may
+// quote what is said, paraphrase it or only say that someone speaks.
+message AudioCaptionWindow {
+  // Zero-based window index, counted per channel.
+  uint32 index = 1;
+  // Window start in milliseconds from the beginning of the media.
+  uint64 start_ms = 2;
+  // Window end in milliseconds from the beginning of the media. Windows
+  // tile the audio and are AudioCaptionSummary.window_ms long, except the
+  // last, which ends where the audio does. A last stretch shorter than one
+  // second is not described (AudioCaptionSummary.captioned_duration_ms
+  // says how much was).
+  uint64 end_ms = 3;
+  // The description, UTF-8. Empty when the model wrote nothing.
+  string text = 4;
+  // Zero-based source channel the window was decoded from; only set under
+  // CHANNEL_MODE_PER_CHANNEL.
+  optional uint32 channel = 5;
+  // Id of the model that wrote the caption, e.g. "qwen3-omni-captioner".
+  string model = 6;
+  // Tokens the stretch of audio took in the model's context.
+  uint32 prompt_tokens = 7;
+  // Tokens the model wrote.
+  uint32 generated_tokens = 8;
+  // True when the model was still writing at
+  // AudioCaptionOptions.max_tokens: `text` stops mid-thought.
+  bool truncated = 9;
 }
 
 // The audio embedding of one stretch of audio: where the stretch lies in
@@ -989,6 +1066,33 @@ message TranscriptComplete {
   // What the stream's AudioEmbeddingWindow events add up to, only when
   // TranscribeOptions.audio_embeddings was set.
   AudioEmbeddingSummary audio_embedding_summary = 13;
+  // What the stream's AudioCaptionWindow events add up to, only when
+  // TranscribeOptions.audio_captions was set.
+  AudioCaptionSummary audio_caption_summary = 14;
+}
+
+// The captions of a whole media: how many AudioCaptionWindow events the
+// stream carried (every channel under CHANNEL_MODE_PER_CHANNEL) and what
+// they cover. A reader that counted fewer lost events.
+message AudioCaptionSummary {
+  // Id of the model that wrote the captions, e.g. "qwen3-omni-captioner".
+  string model = 1;
+  // Number of AudioCaptionWindow events the stream carried.
+  uint32 window_count = 2;
+  // Audio the captions describe, in milliseconds, summed over channels.
+  // Less than the media's duration by at most one second per channel: a
+  // last stretch shorter than that is not described.
+  uint64 captioned_duration_ms = 3;
+  // Length of the stretch one caption describes, in milliseconds:
+  // AudioCaptionOptions.window_ms after the default.
+  uint32 window_ms = 4;
+  // The most tokens one caption could run to:
+  // AudioCaptionOptions.max_tokens after the default.
+  uint32 max_tokens = 5;
+  // Tokens the model wrote over all captions.
+  uint64 generated_tokens = 6;
+  // Captions that stopped at max_tokens (AudioCaptionWindow.truncated).
+  uint32 truncated_count = 7;
 }
 
 // The audio embeddings of a whole media: how many AudioEmbeddingWindow
@@ -1204,6 +1308,8 @@ enum AudioModelTask {
   AUDIO_MODEL_TASK_LANGUAGE_ID = 3;
   // A general audio embedding per window (AudioEmbeddingWindow).
   AUDIO_MODEL_TASK_AUDIO_EMBEDDING = 4;
+  // A description in words per window (AudioCaptionWindow).
+  AUDIO_MODEL_TASK_AUDIO_CAPTION = 5;
 }
 
 // One audio model the server loaded: what it is, where it runs, what it
@@ -1252,6 +1358,18 @@ message AudioModelInfo {
   // models that share the transcript's decoded audio, 48000 for CLAP,
   // which gets a decode of its own at that rate.
   uint32 sample_rate_hz = 15;
+  // Audio caption models only: bytes the text model's runtime (llama.cpp)
+  // holds for the model in host memory beside weights_bytes and
+  // compute_bytes. The weights are not among them: the token table is on
+  // `device` with the rest. Zero for every other model, and under the cpu
+  // backend.
+  uint64 host_bytes = 16;
+  // True for a small model kept to test and prove the runtime of its task
+  // on a device the task's real model does not fit. What it writes is not
+  // what the task promises: "qwen3-asr-0.6b", the stand-in of the caption
+  // task, writes the words that are spoken instead of a description. Not
+  // for production use.
+  bool stand_in = 17;
 }
 
 // Frontend advertisement. Same shape in every ai-pipestream grpc service:
