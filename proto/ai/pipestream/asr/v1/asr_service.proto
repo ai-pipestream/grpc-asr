@@ -98,10 +98,10 @@ message TranscribeOptions {
   string filename = 9;
 
   // Transcribe through a remote, OpenAI-compatible
-  // /audio/transcriptions endpoint instead of the local whisper.cpp pool
-  // (docling's ApiAsrOptions). When set, `model`, `language` and
-  // `word_timestamps` above are not used: the remote options carry their
-  // own. Validated before any media byte is read; requires
+  // /audio/transcriptions endpoint instead of the local whisper.cpp pool.
+  // When set, `model`, `language` and `word_timestamps` above are not
+  // used: the remote options carry their own. Validated before any media
+  // byte is read; requires
   // GRPC_ASR_REMOTE_ALLOWED_HOSTS on the server (FAILED_PRECONDITION when
   // unset, PERMISSION_DENIED when the host or its resolved address is not
   // allowed, INVALID_ARGUMENT when options are malformed).
@@ -113,16 +113,16 @@ message TranscribeOptions {
   optional AsrModelType model_type = 11;
   // Raw preset string when the closed enum has no match yet.
   optional string model_type_raw = 12;
-  // Engine arm (docling AsrEngineConfig). Unset or WHISPER_CPP uses the
-  // local pool; TRANSFORMERS / MLX_WHISPER / NATIVE_WHISPER are typed and
-  // return UNIMPLEMENTED; REMOTE requires `remote` above.
+  // Engine arm. Unset or WHISPER_CPP uses the local pool; TRANSFORMERS /
+  // MLX_WHISPER / NATIVE_WHISPER are typed and return UNIMPLEMENTED; REMOTE
+  // requires `remote` above.
   optional AsrEngineKind engine = 13;
   // At most one of remote, transformers, mlx_whisper, and native_whisper
   // may be set, and it must agree with an explicitly selected engine.
-  // Inline transformers options (docling InlineAsrTransformersOptions).
+  // Inline transformers options.
   // Accepted on the wire; this build returns UNIMPLEMENTED when set.
   optional InlineAsrTransformersOptions transformers = 14;
-  // mlx-whisper options including slim 2.145.0 fields. UNIMPLEMENTED here.
+  // mlx-whisper options. UNIMPLEMENTED here.
   optional InlineAsrMlxWhisperOptions mlx_whisper = 15;
   // openai-whisper native options. UNIMPLEMENTED here.
   optional InlineAsrNativeWhisperOptions native_whisper = 16;
@@ -140,19 +140,18 @@ message TranscribeOptions {
   // How multi-channel audio is decoded. Unset is CHANNEL_MODE_MIXDOWN.
   ChannelMode channel_mode = 19;
 
-  // Raw task string when a caller passes an unparsed task name (docling
-  // parity). Recognized values ("transcribe", "translate", case-insensitive,
-  // or enum names) resolve onto `task`; a conflict with `task` or an unknown
-  // non-empty value fails with INVALID_ARGUMENT.
+  // Raw task string when a caller passes an unparsed task name. Recognized
+  // values ("transcribe", "translate", case-insensitive, or enum names)
+  // resolve onto `task`; a conflict with `task` or an unknown non-empty
+  // value fails with INVALID_ARGUMENT.
   optional string task_raw = 20;
 
-  // Keep the input media reference on the transcript track when supported
-  // (Docling AsrPipelineOptions.keep_media). Unset or false does not keep
-  // media; streamed inputs hold no local file path so true is accepted as
-  // a no-op on stream inputs, matching Docling.
+  // Keep the input media reference on the transcript track when supported.
+  // Unset or false does not keep media; streamed inputs hold no local file
+  // path so true is accepted as a no-op on stream inputs.
   optional bool keep_media = 21;
 
-  // mlx-audio inline options (docling InlineAsrMlxAudioOptions). UNIMPLEMENTED here.
+  // mlx-audio inline options. UNIMPLEMENTED here.
   optional InlineAsrMlxAudioOptions mlx_audio = 22;
 
   // Tag the audio with sound events (speech, music, dog bark, ...) beside
@@ -376,7 +375,7 @@ enum ChannelMode {
   CHANNEL_MODE_PER_CHANNEL = 2;
 }
 
-// Docling slim AsrModelFamily (transformers / NeMo families).
+// Model family of an inline ASR checkpoint (transformers / NeMo families).
 enum AsrModelFamily {
   // No explicit selection; use the enclosing request defaults.
   ASR_MODEL_FAMILY_UNSPECIFIED = 0;
@@ -421,9 +420,9 @@ enum AsrModelType {
   ASR_MODEL_TYPE_WHISPER_LARGE_MLX = 11;
   // Whisper turbo mlx selection.
   ASR_MODEL_TYPE_WHISPER_TURBO_MLX = 12;
-  // Local generic Python Whisper selector; not an upstream preset name.
+  // Generic Python Whisper selection.
   ASR_MODEL_TYPE_WHISPER_NATIVE = 13;
-  // Local generic WhisperS2T selector; not an upstream preset name.
+  // Generic WhisperS2T selection.
   ASR_MODEL_TYPE_WHISPER_S2T = 14;
   // Granite speech 5 0 2b selection.
   ASR_MODEL_TYPE_GRANITE_SPEECH_5_0_2B = 15;
@@ -495,7 +494,7 @@ enum AsrModelType {
   ASR_MODEL_TYPE_PARAKEET_CTC_1_1B_TRANSFORMERS = 48;
 }
 
-// Engine arm for ASR (docling AsrEngineConfig / inline vs API).
+// Engine arm for ASR (inline vs API).
 enum AsrEngineKind {
   // No explicit selection; use the enclosing request defaults.
   ASR_ENGINE_KIND_UNSPECIFIED = 0;
@@ -552,15 +551,14 @@ message InlineAsrMlxAudioOptions {
   // Source language of the audio as an ISO 639-1 code; unset lets the
   // model detect the language or use its default.
   optional string language = 1;
-  // Token limit for each window, used only by the Transformers fallback;
-  // docling's default is 1024.
+  // Token limit for each window, used only by the Transformers fallback.
   optional int32 max_new_tokens = 2;
   // Text that guides the model: the initial prompt for whisper and the
   // instruction for granite.
   optional string prompt = 3;
-  // Hugging Face revision of the checkpoint; docling's default is "main".
+  // Hugging Face revision of the checkpoint.
   optional string revision = 4;
-  // Accelerator device names the backend supports, as docling names them.
+  // Accelerator device names the backend supports.
   repeated string supported_devices = 5;
   // Requested transcription or translation task.
   optional Task task = 6;
@@ -574,10 +572,9 @@ message InlineAsrMlxAudioOptions {
   optional bool trust_remote_code = 9;
 }
 
-// Options for a remote, OpenAI-compatible transcription service: the
-// typed form of docling's ApiAsrOptions. The media is posted as
-// multipart/form-data with response_format=verbose_json, and the timed
-// segments of the answer become Segment events.
+// Options for a remote, OpenAI-compatible transcription service. The media
+// is posted as multipart/form-data with response_format=verbose_json, and
+// the timed segments of the answer become Segment events.
 message RemoteTranscriptionOptions {
   // Transcription endpoint, e.g. http://whisper:8000/v1/audio/transcriptions.
   // Required; http or https only, with a non-empty host, an optional port
@@ -601,13 +598,13 @@ message RemoteTranscriptionOptions {
   // response_format is ignored: verbose_json is required for timings.
   // Keys must be non-empty and every value must set its kind.
   map<string, ScalarValue> params = 7;
-  // Seconds to wait for the answer. Unset means 600 (docling's default);
-  // a set value must be greater than zero and at most 3600.
+  // Seconds to wait for the answer. Unset means 600; a set value must be
+  // greater than zero and at most 3600.
   optional double timeout_seconds = 8;
 }
 
-// One typed scalar where the upstream model holds dict[str, Any]. Same
-// shape as ai.pipestream.parse.v1.ScalarValue in gRParse.
+// One typed scalar of a free-form parameter map. Same shape as
+// ai.pipestream.parse.v1.ScalarValue in gRParse.
 message ScalarValue {
   // Exactly one kind; an unset kind is rejected where a value is required.
   oneof kind {
