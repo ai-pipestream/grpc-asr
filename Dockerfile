@@ -11,13 +11,13 @@
 # load time, which a docker build never has; CMake disables those two at
 # configure time when libcuda.so.1 is absent (GPU hosts still run them).
 
-ARG GRPC_ASR_RUNTIME_IMAGE=nvidia/cuda:13.5.0-runtime-ubuntu24.04
+ARG GRPC_ASR_RUNTIME_IMAGE=nvidia/cuda:13.5.1-runtime-ubuntu24.04
 ARG CUDA_ARCHITECTURES
 
 # ubuntu24.04 base with g++-14: the project builds as C++23 (std::println
 # needs libstdc++ 14+), and GCC 14 is the newest this base ships, so this
 # image does not follow the CPU/OpenVINO images to GCC 15.
-FROM nvidia/cuda:13.5.0-devel-ubuntu24.04 AS build
+FROM nvidia/cuda:13.5.1-devel-ubuntu24.04 AS build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates cmake curl gcc-14 g++-14 git make nasm ninja-build pkg-config xz-utils zlib1g-dev ffmpeg libopencore-amrnb0 libssl-dev libcurl4-openssl-dev libopenh264-dev \
