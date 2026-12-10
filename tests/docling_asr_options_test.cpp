@@ -276,7 +276,8 @@ void verify_service_info_backend() {
   for (const auto& [name, expected] :
        {std::pair{"cpu", asrv1::COMPUTE_BACKEND_CPU},
         std::pair{"cuda", asrv1::COMPUTE_BACKEND_CUDA},
-        std::pair{"openvino", asrv1::COMPUTE_BACKEND_OPENVINO}}) {
+        std::pair{"openvino", asrv1::COMPUTE_BACKEND_OPENVINO},
+        std::pair{"metal", asrv1::COMPUTE_BACKEND_METAL}}) {
     asrv1::GetServiceInfoResponse info;
     asr::populate_service_info_backend(name, &info);
     std::string wire;

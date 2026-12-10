@@ -50,9 +50,11 @@ class AudioAtRate {
     AudioAtRate(ByteStream& stream, const Tools& tools, uint32_t sample_rate,
                 std::stop_token stop);
 
-    // Any other container, through an ffmpeg child over the upload's sealed
-    // memfd. `channel` as above.
-    AudioAtRate(int sealed_memfd, const Tools& tools, uint32_t sample_rate,
+    // Any other container, over the completed upload, which must outlive
+    // this object: an ffmpeg child over its sealed memfd on Linux, or its
+    // heap buffer where the demux runs in process (macOS has no memfd).
+    // `channel` as above.
+    AudioAtRate(ByteStream& completed, const Tools& tools, uint32_t sample_rate,
                 std::optional<uint32_t> channel, std::stop_token stop);
 
     AudioAtRate(const AudioAtRate&) = delete;

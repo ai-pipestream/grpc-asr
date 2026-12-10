@@ -4,6 +4,9 @@
 #pragma once
 
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -79,8 +82,13 @@ inline asr::engine::AudioModelDevice test_device() {
                 .label = "OpenVINO " + openvino_device,
                 .requirement = "GRPC_ASR_BACKEND=openvino"};
     }
-    throw std::runtime_error("FAIL: GRPC_ASR_TEST_AUDIO_DEVICE is cpu, cuda or openvino, not " +
-                             name);
+    if (name == "metal") {
+        return {.device = asr::engine::find_metal_ggml_device(0).device,
+                .label = "MTL0",
+                .requirement = "GRPC_ASR_BACKEND=metal"};
+    }
+    throw std::runtime_error(
+        "FAIL: GRPC_ASR_TEST_AUDIO_DEVICE is cpu, cuda, openvino or metal, not " + name);
 }
 
 // The same window scored twice gives the same scores: nothing carries over
@@ -104,8 +112,20 @@ inline void require_same_scores(const std::vector<float>& expected, const std::v
                                   device.label + ", allowed " + std::to_string(allowed));
 }
 
-// Resident memory of this process in bytes, 0 where /proc does not say.
+// Resident memory of this process in bytes, 0 where the system does not
+// say. On Linux from /proc. On macOS the physical footprint from Mach, which
+// on Apple Silicon also counts the Metal buffers the process holds: host and
+// graphics memory are one pool there.
 inline uint64_t resident_bytes() {
+#ifdef __APPLE__
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info),
+                  &count) != KERN_SUCCESS) {
+        return 0;
+    }
+    return info.phys_footprint;
+#else
     std::ifstream statm("/proc/self/statm");
     uint64_t total_pages = 0;
     uint64_t resident_pages = 0;
@@ -113,6 +133,14 @@ inline uint64_t resident_bytes() {
         return 0;
     }
     return resident_pages * static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+// A growth check on a reading of 0 passes without having measured anything,
+// so the readings around it must be real.
+inline void require_memory_was_read(uint64_t before, uint64_t after) {
+    require(before > 0 && after > 0,
+            "this process's memory could not be read, so its growth is unknown");
 }
 
 // What one /proc/<pid>/fdinfo entry says its DRM client holds in memory:

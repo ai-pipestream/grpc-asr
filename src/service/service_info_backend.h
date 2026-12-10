@@ -10,7 +10,7 @@
 // ggml CUDA backend and its load-time dependency on the driver library.
 namespace asr {
 
-// Maps a known compute backend string ("cpu", "cuda", "openvino") to its
+// Maps a known compute backend string ("cpu", "cuda", "openvino", "metal") to its
 // typed enum, or std::nullopt when unknown.
 std::optional<ai::pipestream::asr::v1::ComputeBackend> parse_compute_backend(
     std::string_view backend);

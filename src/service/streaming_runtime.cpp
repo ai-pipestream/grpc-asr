@@ -55,6 +55,12 @@ StreamingRuntime::StreamingRuntime(engine::ModelPool& pool, const Config& config
           "GRPC_ASR_STREAM_BACKEND=parakeet cannot run with GRPC_ASR_BACKEND=openvino: Parakeet "
           "has no qualified OpenVINO path; use GRPC_ASR_BACKEND=cuda or cpu");
     }
+    if (pool.backend() == "metal") {
+      throw std::invalid_argument(
+          "GRPC_ASR_STREAM_BACKEND=parakeet cannot run with GRPC_ASR_BACKEND=metal: Parakeet "
+          "has no qualified Metal path, and nothing runs on the CPU instead; use "
+          "GRPC_ASR_STREAM_BACKEND=whisper or GRPC_ASR_BACKEND=cpu");
+    }
     auto data = weights(env("GRPC_ASR_PARAKEET_MODEL_PATH"), UINT64_C(8589934592));
     const auto id = env("GRPC_ASR_STREAM_MODEL", "parakeet");
     if (pool.backend() == "cuda") {

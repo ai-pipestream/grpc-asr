@@ -213,6 +213,57 @@ OpenvinoGgmlDevice find_openvino_ggml_device(const std::string& requested) {
     return found;
 }
 
+namespace {
+
+// Device `ordinal` of one ggml backend registry, with its index among the
+// GPU-type devices of every registry. `device` stays nullptr when the
+// registry has no such device.
+CudaGgmlDevice find_registry_gpu(ggml_backend_reg_t registry, int ordinal) {
+    CudaGgmlDevice found;
+    int gpu_index = 0;
+    int registry_index = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count() && ordinal >= 0; i++) {
+        ggml_backend_dev_t device = ggml_backend_dev_get(i);
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(device);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        if (ggml_backend_dev_backend_reg(device) == registry) {
+            if (registry_index == ordinal) {
+                found.device = device;
+                found.gpu_index = gpu_index;
+                found.name = ggml_backend_dev_name(device);
+                found.description = ggml_backend_dev_description(device);
+                break;
+            }
+            registry_index++;
+        }
+        gpu_index++;
+    }
+    return found;
+}
+
+}  // namespace
+
+MetalGgmlDevice find_metal_ggml_device(int metal_device) {
+    // ggml registers its Metal backend as "MTL" and names its devices MTL<n>.
+    ggml_backend_reg_t registry = ggml_backend_reg_by_name("MTL");
+    if (registry == nullptr) {
+        throw std::invalid_argument(
+            "GRPC_ASR_BACKEND=metal: this build has no Metal backend (available: " +
+            backend_names() + "); build with -DGRPC_ASR_METAL=ON on Apple Silicon");
+    }
+    const MetalGgmlDevice found = find_registry_gpu(registry, metal_device);
+    if (found.device == nullptr) {
+        const size_t present = ggml_backend_reg_dev_count(registry);
+        throw std::invalid_argument(
+            "GRPC_ASR_BACKEND=metal: GRPC_ASR_METAL_DEVICE=" + std::to_string(metal_device) +
+            " names no Metal device; ggml's Metal backend sees " + std::to_string(present) +
+            (present == 1 ? " device" : " devices") + "; nothing runs on the CPU instead");
+    }
+    return found;
+}
+
 CudaGgmlDevice find_cuda_ggml_device(int cuda_device) {
     ggml_backend_reg_t registry = ggml_backend_reg_by_name("CUDA");
     if (registry == nullptr) {
@@ -220,27 +271,7 @@ CudaGgmlDevice find_cuda_ggml_device(int cuda_device) {
             "GRPC_ASR_BACKEND=cuda: this build has no CUDA backend (available: " +
             backend_names() + "); build with -DGRPC_ASR_CUDA=ON on a CUDA host");
     }
-    CudaGgmlDevice found;
-    int gpu_index = 0;
-    int cuda_index = 0;
-    for (size_t i = 0; i < ggml_backend_dev_count() && cuda_device >= 0; i++) {
-        ggml_backend_dev_t device = ggml_backend_dev_get(i);
-        const enum ggml_backend_dev_type type = ggml_backend_dev_type(device);
-        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
-            continue;
-        }
-        if (ggml_backend_dev_backend_reg(device) == registry) {
-            if (cuda_index == cuda_device) {
-                found.device = device;
-                found.gpu_index = gpu_index;
-                found.name = ggml_backend_dev_name(device);
-                found.description = ggml_backend_dev_description(device);
-                break;
-            }
-            cuda_index++;
-        }
-        gpu_index++;
-    }
+    const CudaGgmlDevice found = find_registry_gpu(registry, cuda_device);
     if (found.device == nullptr) {
         const size_t present = ggml_backend_reg_dev_count(registry);
         throw std::invalid_argument(

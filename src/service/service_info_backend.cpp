@@ -10,6 +10,7 @@ std::optional<asrv1::ComputeBackend> parse_compute_backend(std::string_view back
     if (backend == "cpu") return asrv1::COMPUTE_BACKEND_CPU;
     if (backend == "cuda") return asrv1::COMPUTE_BACKEND_CUDA;
     if (backend == "openvino") return asrv1::COMPUTE_BACKEND_OPENVINO;
+    if (backend == "metal") return asrv1::COMPUTE_BACKEND_METAL;
     return std::nullopt;
 }
 

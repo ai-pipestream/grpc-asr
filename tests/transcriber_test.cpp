@@ -7,12 +7,14 @@
 // (whisper.cpp's samples/jfk.wav); skips with 77 otherwise.
 
 #include "engine/transcriber.h"
+#include "engine/model_pool.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
 #include <mutex>
 #include <print>
 #include <thread>
@@ -726,14 +728,30 @@ int main() {
         return missing_model_input("no fixture wav at $GRPC_ASR_TEST_SAMPLE");
     }
 
-    whisper_context_params cparams = whisper_context_default_params();
-    cparams.use_gpu = false;
-    g_ctx = whisper_init_from_file_with_params_no_state(model, cparams);
-    require(g_ctx != nullptr, "model loads");
-    g_state = whisper_init_state(g_ctx);
-    require(g_state != nullptr, "state allocates");
-
     try {
+        // The engine runs on the backend GRPC_ASR_TEST_BACKEND names (cpu
+        // when unset), loaded through the pool the server uses, so a device
+        // build proves placement at warmup before any case runs.
+        asr::Config config;
+        config.backend = "cpu";
+        if (const char* backend = env_or_null("GRPC_ASR_TEST_BACKEND")) {
+            config.backend = backend;
+        }
+        require(config.backend == "cpu" || config.backend == "cuda" || config.backend == "metal",
+                "GRPC_ASR_TEST_BACKEND must be cpu, cuda or metal");
+        const std::filesystem::path model_path(model);
+        const std::string filename = model_path.filename().string();
+        require(filename.starts_with("ggml-") && filename.ends_with(".bin"),
+                "the test model is named ggml-NAME.bin, as the pool expects");
+        const std::string name = filename.substr(5, filename.size() - 9);
+        config.models_dir = model_path.parent_path().string();
+        config.models = {name};
+        config.concurrency = 1;
+        asr::engine::ModelPool pool(config);
+        auto lease = pool.acquire(name);
+        g_ctx = lease.context();
+        g_state = lease.state();
+        std::println("transcriber-test backend={}", config.backend);
         verify_jfk(jfk);
         verify_word_timestamps(jfk);
         verify_valid_pcm_bounds(jfk);
@@ -750,8 +768,6 @@ int main() {
         std::println(stderr, "{}", error.what());
         return 1;
     }
-    whisper_free_state(g_state);
-    whisper_free(g_ctx);
     std::println("transcriber-test passed");
     return 0;
 }

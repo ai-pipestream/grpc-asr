@@ -52,6 +52,13 @@
 #include <unistd.h>
 #include <vector>
 
+#ifdef __APPLE__
+#include <climits>
+#include <mach-o/dyld.h>
+// Darwin declares no environ in <unistd.h>, and has no /proc/self/exe.
+extern char** environ;
+#endif
+
 #include "common-ggml.h"
 #include "config.h"
 #include "engine/model_pool.h"
@@ -425,7 +432,13 @@ std::vector<std::string> run_boot(int number, const std::filesystem::path& work)
         envp.push_back(variable.data());
     }
     envp.push_back(nullptr);
+#ifdef __APPLE__
+    char self[PATH_MAX];
+    uint32_t self_size = sizeof(self);
+    require(_NSGetExecutablePath(self, &self_size) == 0, "this binary's own path fits");
+#else
     char self[] = "/proc/self/exe";
+#endif
     char* argv[] = {self, nullptr};
     pid_t child = 0;
     require(posix_spawn(&child, self, nullptr, nullptr, argv, envp.data()) == 0,

@@ -262,6 +262,7 @@ void verify_real_model(const std::string& models_dir, const std::vector<float>& 
                  "bytes (to {}) and its graphics device memory by {} bytes (to {})",
                  id, model.device_label(), resident_grown, resident_after, device_grown,
                  device_after);
+    require_memory_was_read(resident_before, resident_after);
     require(resident_grown < model.weights_bytes() && device_grown < model.weights_bytes(),
             id + ": 16 more window lengths grew the process by " + std::to_string(resident_grown) +
                 " bytes and its graphics device memory by " + std::to_string(device_grown) +
