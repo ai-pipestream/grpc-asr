@@ -195,12 +195,23 @@ AudioCaptionModel::AudioCaptionModel(std::string id, const std::string& model_pa
         }
         sample_rate_ = static_cast<size_t>(rate);
 
-        // Where the bytes are. llama.cpp accounts per buffer type; the
-        // device's own is the device, everything else is host memory.
+        // Where the bytes are. llama.cpp accounts per buffer type. The
+        // device's own type is the device, and so is any other type the
+        // device owns that is not host memory: on Metal llama.cpp hands the
+        // memory-mapped weights to the device as they are, in the device's
+        // second buffer type (MTL0_Mapped), and the graphs read them there.
+        // A device's host-side type (CUDA's pinned host memory, which also
+        // names the device) says it is host memory and is counted as such,
+        // like everything else.
         ggml_backend_buffer_type_t device_buffers =
             device_.device != nullptr ? ggml_backend_dev_buffer_type(device_.device) : nullptr;
+        const auto on_device = [&](ggml_backend_buffer_type_t buffer_type) {
+            return device_buffers == nullptr || buffer_type == device_buffers ||
+                   (ggml_backend_buft_get_device(buffer_type) == device_.device &&
+                    !ggml_backend_buft_is_host(buffer_type));
+        };
         for (const auto& [buffer_type, bytes] : llama_get_memory_breakdown(context_)) {
-            if (device_buffers == nullptr || buffer_type == device_buffers) {
+            if (on_device(buffer_type)) {
                 weights_bytes_ += bytes.model;
                 compute_bytes_ += bytes.context + bytes.compute;
             } else {
