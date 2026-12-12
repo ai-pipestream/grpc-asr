@@ -5,6 +5,8 @@
 #include "engine/docling_asr_options.h"
 #include "service/service_info_backend.h"
 
+#include <cctype>
+#include <iterator>
 #include <print>
 #include <string>
 
@@ -199,6 +201,66 @@ void verify_keep_media_option() {
   }
 }
 
+// docling slim 2.158.0 AsrModelType members that gained a tag here (#5546
+// registry): tag, docling id. Each enum value is named after its id in upper
+// case, is a valid value, runs no whisper.cpp model, and is UNIMPLEMENTED by
+// name rather than defaulted or refused as unknown.
+void verify_registry_model_types() {
+  struct Entry {
+    int tag;
+    const char* docling_id;
+  };
+  static constexpr Entry kEntries[] = {
+      {49, "whisper_tiny_native"},          {50, "whisper_small_native"},
+      {51, "whisper_medium_native"},        {52, "whisper_base_native"},
+      {53, "whisper_large_native"},         {54, "whisper_turbo_native"},
+      {55, "whisper_tiny_en_native"},       {56, "whisper_base_en_native"},
+      {57, "whisper_small_en_native"},      {58, "whisper_medium_en_native"},
+      {59, "whisper_distil_small_en_native"}, {60, "whisper_distil_medium_en_native"},
+      {61, "whisper_distil_large_v3_native"}, {62, "whisper_distil_large_v3_5_native"},
+      {63, "whisper_tiny_s2t"},             {64, "whisper_tiny_en_s2t"},
+      {65, "whisper_base_s2t"},             {66, "whisper_base_en_s2t"},
+      {67, "whisper_small_s2t"},            {68, "whisper_small_en_s2t"},
+      {69, "whisper_distil_small_en_s2t"},  {70, "whisper_medium_s2t"},
+      {71, "whisper_medium_en_s2t"},        {72, "whisper_distil_medium_en_s2t"},
+      {73, "whisper_large_v3_s2t"},         {74, "whisper_distil_large_v3_s2t"},
+      {75, "whisper_distil_large_v3_5_s2t"}, {76, "whisper_large_v3_turbo_s2t"},
+  };
+  static_assert(std::size(kEntries) == 28, "28 registry ids gained a tag");
+  const google::protobuf::EnumDescriptor* descriptor = asrv1::AsrModelType_descriptor();
+  for (const Entry& entry : kEntries) {
+    std::string upper = entry.docling_id;
+    for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    const auto* value = descriptor->FindValueByNumber(entry.tag);
+    require(value != nullptr, std::string("tag exists for ") + entry.docling_id);
+    require(value->name() == "ASR_MODEL_TYPE_" + upper,
+            std::string("tag ") + std::to_string(entry.tag) + " is named for " + entry.docling_id +
+                ", got " + std::string(value->name()));
+    const auto model = static_cast<asrv1::AsrModelType>(entry.tag);
+    require(asrv1::AsrModelType_IsValid(model), std::string(entry.docling_id) + " is valid");
+    require(!whisper_cpp_model_for(model).has_value(),
+            std::string(entry.docling_id) + " maps to no whisper.cpp model");
+    asrv1::TranscribeOptions options;
+    options.set_model_type(model);
+    expect_unimplemented(options, "model_type",
+                         std::string(entry.docling_id) + " is UNIMPLEMENTED, not defaulted");
+    asrv1::TranscribeOptions wire_trip;
+    std::string wire;
+    require(options.SerializeToString(&wire) && wire_trip.ParseFromString(wire) &&
+                wire_trip.has_model_type() && wire_trip.model_type() == model,
+            std::string(entry.docling_id) + " round-trips over protobuf with presence");
+  }
+  // The two engine selectors keep their tags and still map to no model.
+  require(descriptor->FindValueByNumber(13)->name() == "ASR_MODEL_TYPE_WHISPER_NATIVE" &&
+              descriptor->FindValueByNumber(14)->name() == "ASR_MODEL_TYPE_WHISPER_S2T",
+          "tags 13 and 14 keep their names");
+  require(descriptor->value_count() == 1 + 48 + 28, "AsrModelType has 77 values (0 and 1 to 76)");
+  require(descriptor->FindValueByNumber(77) == nullptr, "no tag past 76");
+  asrv1::TranscribeOptions beyond;
+  beyond.set_model_type(static_cast<asrv1::AsrModelType>(77));
+  expect_invalid(beyond, "model_type", "a tag past 76 is an unknown value");
+}
+
 void verify_mlx_audio_options() {
   const auto* mlx_audio_field = asrv1::TranscribeOptions::descriptor()->FindFieldByNumber(22);
   require(mlx_audio_field != nullptr && mlx_audio_field->name() == "mlx_audio",
@@ -258,6 +320,8 @@ void verify_mlx_audio_options() {
     require(preset_opt.model_type_raw().empty(), "enum value does not coerce into model_type_raw");
     expect_unimplemented(preset_opt, "model_type", "new #5181 AsrModelType returns UNIMPLEMENTED");
   }
+
+  verify_registry_model_types();
 
   asrv1::TranscribeOptions unknown_raw;
   unknown_raw.set_model_type_raw("future_unlisted_asr_model");

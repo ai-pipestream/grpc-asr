@@ -391,8 +391,12 @@ enum AsrModelFamily {
   ASR_MODEL_FAMILY_NEMOTRON = 5;
 }
 
-// Subset of the 2.145.0 preset vocabulary. Other names use model_type_raw.
-// Explicit native and S2T model-size presets are not yet enumerated here.
+// The docling slim 2.158.0 AsrModelType vocabulary: 74 members at tags 1 to
+// 12 and 15 to 76, each named after its docling id in upper case
+// (ASR_MODEL_TYPE_WHISPER_TINY_NATIVE is "whisper_tiny_native").
+// WHISPER_NATIVE = 13 and WHISPER_S2T = 14 are engine selectors with no
+// docling member. Other names use model_type_raw. This build runs only the
+// whisper.cpp presets (tags 1 to 6); every other value is UNIMPLEMENTED.
 enum AsrModelType {
   // No explicit selection; use the enclosing request defaults.
   ASR_MODEL_TYPE_UNSPECIFIED = 0;
@@ -492,6 +496,62 @@ enum AsrModelType {
   ASR_MODEL_TYPE_NEMOTRON_SPEECH_STREAMING_EN_0_6B_TRANSFORMERS = 47;
   // Parakeet ctc 1.1b transformers selection.
   ASR_MODEL_TYPE_PARAKEET_CTC_1_1B_TRANSFORMERS = 48;
+  // Docling preset "whisper_tiny_native".
+  ASR_MODEL_TYPE_WHISPER_TINY_NATIVE = 49;
+  // Docling preset "whisper_small_native".
+  ASR_MODEL_TYPE_WHISPER_SMALL_NATIVE = 50;
+  // Docling preset "whisper_medium_native".
+  ASR_MODEL_TYPE_WHISPER_MEDIUM_NATIVE = 51;
+  // Docling preset "whisper_base_native".
+  ASR_MODEL_TYPE_WHISPER_BASE_NATIVE = 52;
+  // Docling preset "whisper_large_native".
+  ASR_MODEL_TYPE_WHISPER_LARGE_NATIVE = 53;
+  // Docling preset "whisper_turbo_native".
+  ASR_MODEL_TYPE_WHISPER_TURBO_NATIVE = 54;
+  // Docling preset "whisper_tiny_en_native".
+  ASR_MODEL_TYPE_WHISPER_TINY_EN_NATIVE = 55;
+  // Docling preset "whisper_base_en_native".
+  ASR_MODEL_TYPE_WHISPER_BASE_EN_NATIVE = 56;
+  // Docling preset "whisper_small_en_native".
+  ASR_MODEL_TYPE_WHISPER_SMALL_EN_NATIVE = 57;
+  // Docling preset "whisper_medium_en_native".
+  ASR_MODEL_TYPE_WHISPER_MEDIUM_EN_NATIVE = 58;
+  // Docling preset "whisper_distil_small_en_native".
+  ASR_MODEL_TYPE_WHISPER_DISTIL_SMALL_EN_NATIVE = 59;
+  // Docling preset "whisper_distil_medium_en_native".
+  ASR_MODEL_TYPE_WHISPER_DISTIL_MEDIUM_EN_NATIVE = 60;
+  // Docling preset "whisper_distil_large_v3_native".
+  ASR_MODEL_TYPE_WHISPER_DISTIL_LARGE_V3_NATIVE = 61;
+  // Docling preset "whisper_distil_large_v3_5_native".
+  ASR_MODEL_TYPE_WHISPER_DISTIL_LARGE_V3_5_NATIVE = 62;
+  // Docling preset "whisper_tiny_s2t".
+  ASR_MODEL_TYPE_WHISPER_TINY_S2T = 63;
+  // Docling preset "whisper_tiny_en_s2t".
+  ASR_MODEL_TYPE_WHISPER_TINY_EN_S2T = 64;
+  // Docling preset "whisper_base_s2t".
+  ASR_MODEL_TYPE_WHISPER_BASE_S2T = 65;
+  // Docling preset "whisper_base_en_s2t".
+  ASR_MODEL_TYPE_WHISPER_BASE_EN_S2T = 66;
+  // Docling preset "whisper_small_s2t".
+  ASR_MODEL_TYPE_WHISPER_SMALL_S2T = 67;
+  // Docling preset "whisper_small_en_s2t".
+  ASR_MODEL_TYPE_WHISPER_SMALL_EN_S2T = 68;
+  // Docling preset "whisper_distil_small_en_s2t".
+  ASR_MODEL_TYPE_WHISPER_DISTIL_SMALL_EN_S2T = 69;
+  // Docling preset "whisper_medium_s2t".
+  ASR_MODEL_TYPE_WHISPER_MEDIUM_S2T = 70;
+  // Docling preset "whisper_medium_en_s2t".
+  ASR_MODEL_TYPE_WHISPER_MEDIUM_EN_S2T = 71;
+  // Docling preset "whisper_distil_medium_en_s2t".
+  ASR_MODEL_TYPE_WHISPER_DISTIL_MEDIUM_EN_S2T = 72;
+  // Docling preset "whisper_large_v3_s2t".
+  ASR_MODEL_TYPE_WHISPER_LARGE_V3_S2T = 73;
+  // Docling preset "whisper_distil_large_v3_s2t".
+  ASR_MODEL_TYPE_WHISPER_DISTIL_LARGE_V3_S2T = 74;
+  // Docling preset "whisper_distil_large_v3_5_s2t".
+  ASR_MODEL_TYPE_WHISPER_DISTIL_LARGE_V3_5_S2T = 75;
+  // Docling preset "whisper_large_v3_turbo_s2t".
+  ASR_MODEL_TYPE_WHISPER_LARGE_V3_TURBO_S2T = 76;
 }
 
 // Engine arm for ASR (inline vs API).
