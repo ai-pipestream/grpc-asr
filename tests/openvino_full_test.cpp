@@ -57,6 +57,7 @@
 #include <fstream>
 #include <print>
 #include <spawn.h>
+#include <signal.h>
 #include <span>
 #include <sstream>
 #include <stdexcept>
