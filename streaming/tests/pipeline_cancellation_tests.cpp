@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <thread>
 
 using namespace std::chrono_literals;
 namespace mediapb = media::mediapb;
@@ -23,24 +24,57 @@ struct Server {
   ~Server() {instance->Shutdown(std::chrono::system_clock::now()+1s); instance->Wait();}
   std::string address() const {return "127.0.0.1:"+std::to_string(port);}
 };
+// One worker call held open after its handshake. `open` is false when the
+// worker refused the call; `refusal` then carries the worker's status.
 struct Idle {
   grpc::ClientContext context;
   std::unique_ptr<grpc::ClientReaderWriter<mediapb::TranscribeRequest,mediapb::TranscribeResponse>> rpc;
+  bool open = false;
+  grpc::Status refusal;
   explicit Idle(mediapb::SpeechWorkerService::Stub& stub) {
-    context.set_deadline(std::chrono::system_clock::now()+30s);
+    // Longer than the test's ctest TIMEOUT, so a held call can never expire
+    // on its own and hand its slot to a later open.
+    context.set_deadline(std::chrono::system_clock::now()+90s);
     rpc = stub.Transcribe(&context);
     mediapb::TranscribeRequest request;
     request.mutable_open()->set_stream_id(media::uuid());
     request.mutable_open()->mutable_options()->set_model_id("test-tiny.en");
-    check(rpc->Write(request), "idle worker request failed");
     mediapb::TranscribeResponse response;
-    check(rpc->Read(&response) && response.has_opened(), "worker slot unavailable");
+    if (rpc->Write(request) && rpc->Read(&response)) {
+      check(response.has_opened(), "idle worker answered its open with something other than a handshake");
+      open = true;
+    } else {
+      refusal = rpc->Finish();
+    }
   }
   ~Idle() {
+    if (!open) return;
     context.TryCancel(); mediapb::TranscribeResponse response;
     while (rpc->Read(&response)) {} rpc->Finish();
   }
 };
+std::unique_ptr<Idle> hold(mediapb::SpeechWorkerService::Stub& stub) {
+  auto idle = std::make_unique<Idle>(stub);
+  check(idle->open, "worker slot unavailable");
+  return idle;
+}
+// A cancelled ingress finishes the client side of its worker call at once,
+// but the worker frees the stream slot only when its handler sees the cancel
+// and returns, which a loaded host can delay past the next open. Wait for the
+// slot itself: retry while the worker answers "stream limit reached", fail on
+// any other answer, and give up after `limit`. The held calls outlive the
+// limit, so only the cancelled call can free the slot in that time.
+std::unique_ptr<Idle> hold_released_slot(mediapb::SpeechWorkerService::Stub& stub, std::chrono::seconds limit) {
+  const auto until = std::chrono::steady_clock::now()+limit;
+  for (;;) {
+    auto idle = std::make_unique<Idle>(stub);
+    if (idle->open) return idle;
+    check(idle->refusal.error_code()==grpc::StatusCode::RESOURCE_EXHAUSTED,
+          "worker refused the replacement call for a reason other than a full stream table");
+    check(std::chrono::steady_clock::now()<until, "cancelled ingress never released its worker slot");
+    std::this_thread::sleep_for(10ms);
+  }
+}
 int main(int argc, char** argv) {
   try {
     check(argc==2, "usage: pipeline_cancellation_tests TINY_EN_MODEL");
@@ -74,7 +108,7 @@ int main(int argc, char** argv) {
     media::SpeechWorker worker(model); Server worker_server(worker);
     auto worker_stub = mediapb::SpeechWorkerService::NewStub(grpc::CreateChannel(worker_server.address(), grpc::InsecureChannelCredentials()));
     std::vector<std::unique_ptr<Idle>> held;
-    for (int i=0; i<31; ++i) held.push_back(std::make_unique<Idle>(*worker_stub));
+    for (int i=0; i<31; ++i) held.push_back(hold(*worker_stub));
     media::SpeechPipelineFactory factory(worker_server.address());
     media::Registry registry; media::Service service(registry, &factory); Server ingress(service);
     auto stub = mediapb::MediaService::NewStub(grpc::CreateChannel(ingress.address(), grpc::InsecureChannelCredentials()));
@@ -132,7 +166,7 @@ int main(int argc, char** argv) {
           item.event().closed().source_byte_count()==prefix.size() &&
           item.event().closed().source_sha256()==media::sha256(prefix), "cancelled pipeline accounting lost");
     // The other 31 calls remain live. This can succeed only if ingress released its downstream call.
-    auto replacement = std::make_unique<Idle>(*worker_stub);
+    auto replacement = hold_released_slot(*worker_stub, 15s);
     observer_context.TryCancel(); while (observer->Read(&item)) {} observer->Finish();
     std::cout << "Cancelled ingress released its worker slot and preserved terminal accounting\n";
   } catch (const std::exception& error) {std::cerr << error.what() << '\n';return 1;}
