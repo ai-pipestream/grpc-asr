@@ -709,7 +709,7 @@ FFmpeg and CMake. If omitted, each uses the available processor count.
 sudo -n docker buildx build --platform linux/arm64 --target production --load \
   --build-arg GRPC_ASR_BUILD_IMAGE=nvidia/cuda:13.2.1-devel-ubuntu24.04 \
   --build-arg GRPC_ASR_RUNTIME_IMAGE=nvidia/cuda:13.2.1-runtime-ubuntu24.04 \
-  --build-arg CUDA_ARCHITECTURES=87 --build-arg GRPC_ASR_BUILD_JOBS=4 \
+  --build-arg CUDA_ARCHITECTURES=87 --build-arg GRPC_ASR_BUILD_JOBS=2 \
   -t grpc-asr:orin .
 sudo -n docker run --rm --runtime=nvidia --read-only --tmpfs /tmp:size=128m \
   -v "$PWD/models:/models:ro" -p 127.0.0.1:50055:50055 \

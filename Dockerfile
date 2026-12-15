@@ -46,7 +46,7 @@ COPY . .
 # whisper.cpp, CUDA, or the toolchain moves.
 RUN --mount=type=cache,id=grpc-asr-${TARGETARCH}-${GRPC_ASR_BUILD_IMAGE}-sm${CUDA_ARCHITECTURES}-gcc14-cxx23-grpc1.83.0-whisper1.9.5,sharing=locked,target=/build \
     cmake -U 'GGML_*' -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
-        -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+        -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14 \
         -DGRPC_ASR_WERROR=ON -DGRPC_ASR_CUDA=ON \
         ${CUDA_ARCHITECTURES:+-DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCHITECTURES} \
     && cmake --build /build --target grpc-asr-server grpc-asr-tests --parallel "${GRPC_ASR_BUILD_JOBS:-$(nproc)}" \
@@ -56,6 +56,7 @@ RUN --mount=type=cache,id=grpc-asr-${TARGETARCH}-${GRPC_ASR_BUILD_IMAGE}-sm${CUD
     && cp /build/asr-service-test /build/transcriber-test /out/tests/ \
     && cp /build/_deps/whisper-src/samples/jfk.wav /out/tests/ \
     && cp -L /usr/lib/$(gcc -dumpmachine)/libopenh264.so.* /opt/ffmpeg/lib/ \
+    && cp -L /usr/local/cuda/lib64/stubs/libcuda.so /out/libcuda.so.1 \
     && cp /usr/share/doc/libopenh264-dev/copyright /out/openh264-copyright
 
 FROM ${GRPC_ASR_RUNTIME_IMAGE} AS runtime
@@ -91,7 +92,7 @@ LABEL ai.pipestream.ffmpeg.license="LGPL-2.1-or-later" \
 # GPU-less CI runner via LD_LIBRARY_PATH=/opt/cuda-stubs. Nothing loads it
 # otherwise: on GPU hosts the injected real driver wins because this
 # directory is never searched.
-COPY --from=build /usr/local/cuda/lib64/stubs/libcuda.so /opt/cuda-stubs/libcuda.so.1
+COPY --from=build /out/libcuda.so.1 /opt/cuda-stubs/libcuda.so.1
 
 ENV PATH=/opt/ffmpeg/bin:$PATH \
     GRPC_ASR_FFMPEG=/opt/ffmpeg/bin/ffmpeg \
