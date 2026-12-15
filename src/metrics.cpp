@@ -553,7 +553,7 @@ std::string render_prometheus_metrics() {
            "# TYPE grpc_asr_windows_total counter\n"
         << "grpc_asr_windows_total " << t.windows_total.load(std::memory_order_relaxed) << '\n';
 
-    out << "# HELP grpc_asr_window_redecodes_total Window boundary hold-back segments re-decoded in the next window.\n"
+    out << "# HELP grpc_asr_window_redecodes_total Window boundaries with audio held for re-decoding.\n"
            "# TYPE grpc_asr_window_redecodes_total counter\n"
         << "grpc_asr_window_redecodes_total "
         << t.window_redecodes_total.load(std::memory_order_relaxed) << '\n';
