@@ -721,6 +721,14 @@ Mount `ggml-tiny.en.bin` in the models directory for this example.
 Linux retains the default FFmpeg subprocess and memfd collector path.
 Check the startup placement report for the full Whisper graph on CUDA0.
 
+For the CUDA placement test on Orin, set `GRPC_ASR_TEST_JETSON_NVMAP=1`
+when `nvidia-smi` reports unavailable per-process memory. This requires
+the server PID to hold an integrated GPU control handle and a positive
+allocation in `/sys/kernel/debug/nvmap/iovmm/clients`. The host test uses
+`sudo -n` for these two reads when run as a non-root user. The default
+test continues to require per-process memory from `nvidia-smi` on other
+hosts. All graph and startup checks apply in both modes.
+
 ### OpenVINO image
 
 The OpenVINO image carries OpenVINO 2026.4.1 (Intel's release archive,
