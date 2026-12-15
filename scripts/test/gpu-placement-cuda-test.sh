@@ -59,7 +59,7 @@ fail() { echo "gpu-placement-cuda: FAIL: $*" >&2; exit 1; }
 # process running the model. Keep the desktop gate as the default. Never
 # infer a server allocation from global GPU load or system memory usage.
 server_memory_mib() {
-  local pid=$1 ctrl kib
+  local pid=$1 ctrl kib driver host_hash loaded_hash
   [[ $pid =~ ^[1-9][0-9]*$ ]] || fail "invalid server PID"
   if [[ ${GRPC_ASR_TEST_JETSON_NVMAP:-0} == 0 ]]; then
     nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits |
@@ -74,6 +74,24 @@ server_memory_mib() {
   ctrl=$("${reader[@]}" find "/proc/$pid/fd" -maxdepth 1 -type l \
           -lname '/dev/nvgpu/igpu*/ctrl' -printf '%l\n' -quit)
   [[ -n $ctrl ]] || fail "no integrated GPU control handle for PID $pid"
+  # Require one live L4T driver mapping, never the build stub. Resolve
+  # the mapped path in the server's mount namespace, then compare bytes.
+  driver=$("${reader[@]}" cat "/proc/$pid/maps" |
+    awk '/\/libcuda\.so(\.|[[:space:]]|$)/ {
+      if ($6 !~ /^\/opt\/nvidia\/l4t-gpu-libs\/nvgpu\/libcuda\.so\.1(\.[0-9]+)*$/ ||
+          NF != 6 || (path && path != $6)) bad=1
+      path=$6
+      if ($2 ~ /x/) executable=1
+    }
+    END { if (bad || !executable) exit 1; print path }') ||
+    fail "no unique executable L4T CUDA driver mapping for PID $pid"
+  host_hash=$(sha256sum /opt/nvidia/l4t-gpu-libs/nvgpu/libcuda.so.1)
+  loaded_hash=$("${reader[@]}" sha256sum "/proc/$pid/root$driver")
+  host_hash=${host_hash%% *}
+  loaded_hash=${loaded_hash%% *}
+  [[ $host_hash =~ ^[0-9a-f]{64}$ && $loaded_hash == "$host_hash" ]] ||
+    fail "server CUDA driver differs from host L4T driver"
+  echo "Jetson PID $pid maps $driver matching host SHA256 $host_hash" >&2
   kib=$("${reader[@]}" cat /sys/kernel/debug/nvmap/iovmm/clients |
     awk -v pid="$pid" '
       $3 == pid {
@@ -122,6 +140,8 @@ code=$?
 set -e
 head -3 "$work/nogpu.log"
 [ "$code" != 0 ] && [ "$code" != 124 ] || fail "no GPU: startup exit $code, wanted a failure"
+grep -Eq 'error while loading shared libraries: libcuda[.]so[.]1: cannot open shared object file|Startup failed: GRPC_ASR_BACKEND=cuda: GRPC_ASR_CUDA_DEVICE=0 names no CUDA device' "$work/nogpu.log" ||
+  fail "no GPU: expected the missing driver or CUDA device error"
 ! grep -q "grpc-asr listening on" "$work/nogpu.log" || fail "no GPU: the server came up"
 echo "failed as required (exit $code)"
 
@@ -159,8 +179,9 @@ awk '
     if (n != 4) { print "expected four graphs: " $0; bad = 1; next }
     split("conv encoder cross decoder", want, " ")
     for (i = 1; i <= 4; i++) {
-      split(stage[i], part, " "); split(part[2], frac, "/")
-      if (part[1] != want[i] || frac[1] != frac[2] || frac[2] + 0 <= 0) {
+      fields = split(stage[i], part, " "); split(part[2], frac, "/")
+      if (fields != 2 || part[1] != want[i] || part[2] !~ /^[1-9][0-9]*\/[1-9][0-9]*$/ ||
+          frac[1] != frac[2]) {
         print "graph " want[i] " is not fully on the device: " $0; bad = 1
       }
     }
@@ -172,6 +193,14 @@ curl -sf "http://127.0.0.1:$port/metrics" > "$work/metrics.prom"
 grep -qx 'grpc_asr_whisper_off_device_nodes_total 0' "$work/metrics.prom" ||
   fail "grpc_asr_whisper_off_device_nodes_total is not 0"
 
+if [[ ${GRPC_ASR_TEST_JETSON_NVMAP:-0} == 1 ]]; then
+  grep -Fxq 'grpc-asr cuda: GRPC_ASR_CUDA_DEVICE=0 is ggml device CUDA0 (Orin)' "$work/boot.log" ||
+    fail "expected the Orin CUDA device"
+  if grep -Fv ' full graph on CUDA0 (Orin);' "$work/placement.txt"; then
+    fail "expected all Whisper graphs on the Orin CUDA device"
+  fi
+  echo "Orin Whisper off-device nodes: 0"
+fi
 pid=$(docker inspect -f '{{.State.Pid}}' "$server")
 held=$(server_memory_mib "$pid")
 [ -n "$held" ] && [ "$held" -gt 0 ] || fail "no GPU memory for the server process"
