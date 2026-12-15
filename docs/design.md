@@ -627,11 +627,15 @@ clamped into `[GRPC_ASR_MIN_WINDOW_SECONDS, GRPC_ASR_WINDOW_SECONDS]`). Once at
 least `GRPC_ASR_MIN_WINDOW_SECONDS` (default 30 s) of fresh PCM is buffered, if
 the upstream source stalls for `GRPC_ASR_WINDOW_STALL_MS` (default 500 ms)
 before EOF, the window cuts at the buffered sample count and runs `whisper_full`
-immediately instead of waiting for 480 s of audio. Segments wholly inside a
-window finalize immediately after it; the window's last segment is emitted as a
-partial and re-decoded from its own start in the next window (finals replace
-partials by index). PCM behind a final is dropped, so resident memory never
-grows with media length.
+immediately instead of waiting for 480 s of audio. A non-final window normally
+holds its last segment for re-decoding from that segment's start. When at most
+one second of audio remains there, Whisper can assign words to both sides of
+the boundary. We also retain the preceding segment if it touches or overlaps the
+tail, starts earlier in the second half of the window, and leaves at least one
+segment to finalize. Live previews stop before held audio because the next
+decode can merge segments or return silence. Finals replace partials by index.
+EOF commits the remaining segments. PCM behind a final is dropped, so resident
+memory stays bounded by the window.
 
 **Live feeds.** Both `MediaService` (native libavformat) and `AsrService`
 (in-process miniaudio and live `pipe:0` ffmpeg demux for Ogg, WebM/MKV,

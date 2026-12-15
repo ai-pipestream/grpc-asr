@@ -23,8 +23,8 @@
 #      placement check);
 #   4. with the GPU: every loaded model must log "full graph on CUDA<n>
 #      (<card name>)" with all compute nodes of all four Whisper graphs on
-#      the device, the off-device counter must read 0, and nvidia-smi must
-#      list the server process with GPU memory;
+#      the device, the off-device counter must read 0, and the server PID must
+#      hold GPU memory (nvidia-smi, or opt-in nvmap on Jetson Orin);
 #   5. with GRPC_ASR_PARAKEET_MODEL set (#35): the same with Parakeet as the
 #      streaming model, with the compute nodes of its encoder, predictor and
 #      joint graphs on the device, and more GPU memory in use than in step 4;
@@ -54,6 +54,56 @@ cleanup() {
 }
 trap cleanup EXIT
 fail() { echo "gpu-placement-cuda: FAIL: $*" >&2; exit 1; }
+
+# Orin uses shared memory. Its nvidia-smi returns [N/A] even for the
+# process running the model. Keep the desktop gate as the default. Never
+# infer a server allocation from global GPU load or system memory usage.
+server_memory_mib() {
+  local pid=$1 ctrl kib driver host_hash loaded_hash
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || fail "invalid server PID"
+  if [[ ${GRPC_ASR_TEST_JETSON_NVMAP:-0} == 0 ]]; then
+    nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits |
+      awk -F', ' -v pid="$pid" '$1 == pid { print $2 }'
+    return
+  fi
+  [[ $GRPC_ASR_TEST_JETSON_NVMAP == 1 && $(uname -m) == aarch64 ]] &&
+    grep -Fzxq nvidia,tegra234 /proc/device-tree/compatible ||
+    fail "GRPC_ASR_TEST_JETSON_NVMAP=1 requires Jetson Orin"
+  local -a reader=()
+  if (( EUID != 0 )); then reader=(sudo -n); fi
+  ctrl=$("${reader[@]}" find "/proc/$pid/fd" -maxdepth 1 -type l \
+          -lname '/dev/nvgpu/igpu*/ctrl' -printf '%l\n' -quit)
+  [[ -n $ctrl ]] || fail "no integrated GPU control handle for PID $pid"
+  # Require one live L4T driver mapping, never the build stub. Resolve
+  # the mapped path in the server's mount namespace, then compare bytes.
+  driver=$("${reader[@]}" cat "/proc/$pid/maps" |
+    awk '/\/libcuda\.so(\.|[[:space:]]|$)/ {
+      if ($6 !~ /^\/opt\/nvidia\/l4t-gpu-libs\/nvgpu\/libcuda\.so\.1(\.[0-9]+)*$/ ||
+          NF != 6 || (path && path != $6)) bad=1
+      path=$6
+      if ($2 ~ /x/) executable=1
+    }
+    END { if (bad || !executable) exit 1; print path }') ||
+    fail "no unique executable L4T CUDA driver mapping for PID $pid"
+  host_hash=$(sha256sum /opt/nvidia/l4t-gpu-libs/nvgpu/libcuda.so.1)
+  loaded_hash=$("${reader[@]}" sha256sum "/proc/$pid/root$driver")
+  host_hash=${host_hash%% *}
+  loaded_hash=${loaded_hash%% *}
+  [[ $host_hash =~ ^[0-9a-f]{64}$ && $loaded_hash == "$host_hash" ]] ||
+    fail "server CUDA driver differs from host L4T driver"
+  echo "Jetson PID $pid maps $driver matching host SHA256 $host_hash" >&2
+  kib=$("${reader[@]}" cat /sys/kernel/debug/nvmap/iovmm/clients |
+    awk -v pid="$pid" '
+      $3 == pid {
+        if ($1 != "user" || $2 != "grpc-asr-server" || NF != 4 || $4 !~ /^[1-9][0-9]*K$/) bad=1
+        count++; size=$4
+      }
+      END { if (bad || count != 1) exit 1; sub(/K$/, "", size); print size }
+    ') || fail "no unique positive nvmap allocation for PID $pid"
+  [[ $(docker inspect -f '{{.State.Pid}}' "$server") == "$pid" ]] || fail "server PID changed"
+  echo "Jetson PID $pid holds $ctrl and ${kib} KiB in nvmap" >&2
+  echo "$((kib / 1024))"
+}
 
 command -v nvidia-smi >/dev/null 2>&1 || fail "no nvidia-smi on this host; this test needs the NVIDIA GPU"
 cards=$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l)
@@ -90,6 +140,8 @@ code=$?
 set -e
 head -3 "$work/nogpu.log"
 [ "$code" != 0 ] && [ "$code" != 124 ] || fail "no GPU: startup exit $code, wanted a failure"
+grep -Eq 'error while loading shared libraries: libcuda[.]so[.]1: cannot open shared object file|Startup failed: GRPC_ASR_BACKEND=cuda: GRPC_ASR_CUDA_DEVICE=0 names no CUDA device' "$work/nogpu.log" ||
+  fail "no GPU: expected the missing driver or CUDA device error"
 ! grep -q "grpc-asr listening on" "$work/nogpu.log" || fail "no GPU: the server came up"
 echo "failed as required (exit $code)"
 
@@ -127,8 +179,9 @@ awk '
     if (n != 4) { print "expected four graphs: " $0; bad = 1; next }
     split("conv encoder cross decoder", want, " ")
     for (i = 1; i <= 4; i++) {
-      split(stage[i], part, " "); split(part[2], frac, "/")
-      if (part[1] != want[i] || frac[1] != frac[2] || frac[2] + 0 <= 0) {
+      fields = split(stage[i], part, " "); split(part[2], frac, "/")
+      if (fields != 2 || part[1] != want[i] || part[2] !~ /^[1-9][0-9]*\/[1-9][0-9]*$/ ||
+          frac[1] != frac[2]) {
         print "graph " want[i] " is not fully on the device: " $0; bad = 1
       }
     }
@@ -140,10 +193,17 @@ curl -sf "http://127.0.0.1:$port/metrics" > "$work/metrics.prom"
 grep -qx 'grpc_asr_whisper_off_device_nodes_total 0' "$work/metrics.prom" ||
   fail "grpc_asr_whisper_off_device_nodes_total is not 0"
 
+if [[ ${GRPC_ASR_TEST_JETSON_NVMAP:-0} == 1 ]]; then
+  grep -Fxq 'grpc-asr cuda: GRPC_ASR_CUDA_DEVICE=0 is ggml device CUDA0 (Orin)' "$work/boot.log" ||
+    fail "expected the Orin CUDA device"
+  if grep -Fv ' full graph on CUDA0 (Orin);' "$work/placement.txt"; then
+    fail "expected all Whisper graphs on the Orin CUDA device"
+  fi
+  echo "Orin Whisper off-device nodes: 0"
+fi
 pid=$(docker inspect -f '{{.State.Pid}}' "$server")
-held=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits |
-       awk -F', ' -v pid="$pid" '$1 == pid { print $2 }')
-[ -n "$held" ] && [ "$held" -gt 0 ] || fail "nvidia-smi lists no GPU memory for the server process"
+held=$(server_memory_mib "$pid")
+[ -n "$held" ] && [ "$held" -gt 0 ] || fail "no GPU memory for the server process"
 echo "GPU memory held by the server after warmup: $held MiB"
 docker rm -f "$server" >/dev/null
 
@@ -181,8 +241,7 @@ if [ -n "${GRPC_ASR_PARAKEET_MODEL:-}" ]; then
       }
     }' || fail "Parakeet placement is not complete"
   pid=$(docker inspect -f '{{.State.Pid}}' "$server")
-  with_parakeet=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits |
-                  awk -F', ' -v pid="$pid" '$1 == pid { print $2 }')
+  with_parakeet=$(server_memory_mib "$pid")
   [ -n "$with_parakeet" ] && [ "$with_parakeet" -gt "$held" ] ||
     fail "GPU memory with Parakeet (${with_parakeet:-none} MiB) is not above Whisper only ($held MiB)"
   echo "GPU memory with Parakeet: $with_parakeet MiB"
@@ -229,8 +288,7 @@ if [ -n "${audio_models// /}" ]; then
   grep -qx 'grpc_asr_whisper_off_device_nodes_total 0' "$work/audio.prom" ||
     fail "grpc_asr_whisper_off_device_nodes_total is not 0 with audio models loaded"
   pid=$(docker inspect -f '{{.State.Pid}}' "$server")
-  with_audio=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits |
-               awk -F', ' -v pid="$pid" '$1 == pid { print $2 }')
+  with_audio=$(server_memory_mib "$pid")
   [ -n "$with_audio" ] && [ "$with_audio" -gt "$held" ] ||
     fail "GPU memory with audio models (${with_audio:-none} MiB) is not above Whisper only ($held MiB)"
   echo "GPU memory with audio models: $with_audio MiB (Whisper only: $held MiB)"

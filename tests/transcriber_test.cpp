@@ -18,6 +18,7 @@
 #include <mutex>
 #include <print>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "fixture.h"
@@ -201,6 +202,79 @@ std::vector<float> decode_pcm(const std::string& media) {
         pcm.insert(pcm.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(got));
     }
     return pcm;
+}
+
+// Four copies of the 11 s JFK recording. On tiny.en the 30 s edge falls
+// between "for you" and "ask". Restarting at 29 s used to repeat "for you".
+void verify_repeated_speech(const std::string& jfk) {
+    const auto unit = decode_pcm(jfk);
+    std::vector<float> pcm;
+    const std::string first = " and so my fellow americans ask not what your country can do for you";
+    const std::string full = first + " ask what you can do for your country";
+    for (int i = 0; i < 4; ++i) {
+        pcm.insert(pcm.end(), unit.begin(), unit.end());
+    }
+    // When EOF falls exactly at the cut, the re-decode can replace two
+    // tentative segments with just one. No preview may be left dangling.
+    for (const auto& [seconds, words] : {std::pair{44, false}, {44, true}, {30, true}}) {
+        const size_t samples = seconds * asr::media::kModelSampleRate;
+        require(samples <= pcm.size(), "JFK fixture covers the requested audio");
+        EngineOptions options;
+        options.language = "en";
+        options.window_seconds = 30;
+        options.word_timestamps = words;
+        size_t pos = 0;
+        uint32_t finals = 0;
+        uint32_t previews = 0;
+        uint64_t tokens = 0;
+        bool eof = false;
+        bool streamed = false;
+        std::string text;
+        std::string timed_text;
+        const auto result = Transcriber::run(
+            g_ctx, g_state, options,
+            [&](float* out, size_t max_samples) {
+                // The next decode can return silence, leaving no final to
+                // replace a speculative preview from the previous window.
+                require(previews == finals, "no unresolved index crosses a window boundary");
+                const size_t count = std::min(max_samples, samples - pos);
+                eof = count == 0;
+                std::copy_n(pcm.data() + pos, count, out);
+                pos += count;
+                return count;
+            },
+            [&](const EngineSegment& segment, bool is_final) {
+                if (is_final) {
+                    require(segment.index == finals && finals < previews,
+                            "each final replaces its own preview in order");
+                    ++finals;
+                    tokens += segment.token_count;
+                    streamed |= !eof && (seconds == 30 || pos < samples);
+                    text += segment.text;
+                    for (const auto& word : segment.words) timed_text += word.text;
+                } else {
+                    require(segment.index >= finals && segment.index <= previews,
+                            "previews never revise a final or skip an index");
+                    previews = std::max(previews, segment.index + 1);
+                }
+                return true;
+            });
+        require(finals == previews, "all partial indexes resolved at EOF");
+        require(!result.aborted && result.duration_ms == seconds * 1000ULL &&
+                    result.windows == 2 && result.window_redecodes == 1,
+                "one held tail is re-decoded");
+        require(result.final_segments == finals && result.tokens == tokens,
+                "the trailer counts only committed segments and tokens");
+        require(streamed, "previews and finals stream before EOF");
+        const std::string expected = full + full + (seconds == 30 ? first : full + full);
+        auto normalize = [](std::string value) {
+            std::erase_if(value, [](unsigned char c) { return std::ispunct(c); });
+            return lower(value);
+        };
+        require(normalize(text) == expected, "repeated JFK transcript at 30 s: " + text);
+        require(normalize(timed_text) == (words ? expected : ""),
+                "word timestamps preserve the repeated JFK transcript");
+    }
 }
 
 // whisper pads every window to its 30 s analysis frame and can place a
@@ -753,6 +827,7 @@ int main() {
         g_state = lease.state();
         std::println("transcriber-test backend={}", config.backend);
         verify_jfk(jfk);
+        verify_repeated_speech(jfk);
         verify_word_timestamps(jfk);
         verify_valid_pcm_bounds(jfk);
         verify_speaker_labels(jfk);

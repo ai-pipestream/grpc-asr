@@ -21,6 +21,37 @@ void verify_held_back_segment() {
     require(cut.resume_ms == 24000, "the next window starts at the held-back segment");
 }
 
+void verify_short_tail() {
+    // Six segments in 30 s. The last starts only a second before the
+    // cut, just where the preceding segment ended.
+    const asr::engine::PrecedingSegment preceding{22000, 29000};
+    const WindowCut cut = cut_window(6, false, 30000, 29000, preceding);
+    require(cut.finalize == 4 && cut.resume_ms == 22000,
+            "re-decode both sides of an uncertain boundary together");
+    const WindowCut last = cut_window(6, true, 30000, 29000, preceding);
+    require(last.finalize == 6 && last.resume_ms == 30000,
+            "EOF commits even a short tail");
+
+    const WindowCut gap = cut_window(6, false, 30000, 29000, {22000, 28500});
+    require(gap.finalize == 5 && gap.resume_ms == 29000,
+            "a gap before a short tail keeps the preceding segment final");
+    const WindowCut shorter = cut_window(3, false, 10000, 9500, {5000, 9500});
+    require(shorter.finalize == 1 && shorter.resume_ms == 5000,
+            "a half-second tail can retain up to half the window");
+    const WindowCut longer = cut_window(3, false, 10000, 8999, {5000, 8999});
+    require(longer.finalize == 2 && longer.resume_ms == 8999,
+            "a longer tail has room to stand alone");
+    const WindowCut two = cut_window(2, false, 30000, 29000, preceding);
+    require(two.finalize == 1 && two.resume_ms == 29000,
+            "extra context must not prevent a streaming final");
+    const WindowCut early = cut_window(3, false, 30000, 29500, {1000, 29500});
+    require(early.finalize == 2 && early.resume_ms == 29500,
+            "extra context must leave room for fresh PCM");
+    const WindowCut collapsed = cut_window(3, false, 30000, 29500, {29500, 29500});
+    require(collapsed.finalize == 2 && collapsed.resume_ms == 29500,
+            "a zero-length segment adds no context");
+}
+
 void verify_last_window() {
     const WindowCut cut = cut_window(3, /*last_window=*/true, 12000, 9000);
     require(cut.finalize == 3, "the last window finalizes every segment");
@@ -66,6 +97,7 @@ void verify_no_progress_point() {
 int main() {
     try {
         verify_held_back_segment();
+        verify_short_tail();
         verify_last_window();
         verify_empty_window();
         verify_single_segment();

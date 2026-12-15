@@ -698,6 +698,40 @@ docker run --rm --read-only --tmpfs /tmp --gpus all \
 The hot path is diskless: media lives in memory and memfds, so run the
 container `--read-only`.
 
+### CUDA on Jetson Orin
+
+For an Orin with a CUDA 13.2 driver, build the production stage locally
+with CUDA 13.2.1 development and runtime images and target SM 87.
+Both images default to CUDA 13.5.1. `GRPC_ASR_BUILD_JOBS` limits both
+FFmpeg and CMake. If omitted, each uses the available processor count.
+
+```bash
+sudo -n docker buildx build --platform linux/arm64 --target production --load \
+  --build-arg GRPC_ASR_BUILD_IMAGE=nvidia/cuda:13.2.1-devel-ubuntu24.04 \
+  --build-arg GRPC_ASR_RUNTIME_IMAGE=nvidia/cuda:13.2.1-runtime-ubuntu24.04 \
+  --build-arg CUDA_ARCHITECTURES=87 --build-arg GRPC_ASR_BUILD_JOBS=2 \
+  -t grpc-asr:orin .
+sudo -n docker run --rm --runtime=nvidia --read-only --tmpfs /tmp:size=128m \
+  -v "$PWD/models:/models:ro" -p 127.0.0.1:50055:50055 \
+  -e GRPC_ASR_MODELS=tiny.en -e GRPC_ASR_CONCURRENCY=1 \
+  -e GRPC_ASR_WARMUP=1 grpc-asr:orin
+```
+
+Mount `ggml-tiny.en.bin` in the models directory for this example.
+Linux retains the default FFmpeg subprocess and memfd collector path.
+Check the startup placement report for the full Whisper graph on CUDA0.
+
+For the CUDA placement test on Orin, set `GRPC_ASR_TEST_JETSON_NVMAP=1`
+when `nvidia-smi` reports unavailable per-process memory. This requires
+the server PID to hold an integrated GPU control handle and a positive
+allocation in `/sys/kernel/debug/nvmap/iovmm/clients`. The mapped CUDA
+driver must match the SHA-256 of the host L4T driver. The host test
+uses `sudo -n` for privileged reads when run as a non-root user. The default
+test continues to require per-process memory from `nvidia-smi` on other
+hosts. All graph and startup checks apply in both modes.
+
+### OpenVINO image
+
 The OpenVINO image carries OpenVINO 2026.4.1 (Intel's release archive,
 sha256-pinned, on an ubuntu:26.04 base), the Intel GPU plugin, and the NEO
 compute runtime (`intel-opencl-icd` 26.05 from Ubuntu's 26.04 archive,

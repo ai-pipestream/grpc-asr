@@ -35,6 +35,8 @@ struct RunState {
     uint64_t window_end_ms = 0;
     // Global index of the current window's segment 0.
     uint32_t window_base_index = 0;
+    bool last_window = false;
+    int previewed = 0;
     // Zero-based speaker of the current window's segment 0; advances by
     // every speaker turn the finalized segments predicted.
     uint32_t window_base_speaker = 0;
@@ -155,16 +157,34 @@ EngineSegment read_segment(RunState& run, whisper_state* state, int i) {
     return segment;
 }
 
-// whisper commits segments as it decodes; each one is surfaced live as a
-// partial. Finalization happens after the window, when we know which
-// segments the window edge could not have cut.
-void on_new_segment(whisper_context* /*ctx*/, whisper_state* state, int n_new, void* user_data) {
+// Preview and finalization must agree on which indexes are stable. Segment
+// times are available even when callers do not request word timestamps.
+WindowCut window_cut_for(const RunState& run, whisper_state* state, int segments) {
+    const uint64_t window_ms = run.window_end_ms - run.window_base_ms;
+    const auto relative_ms = [&](int64_t ticks) {
+        return bounded_time_ms(run, ticks) - run.window_base_ms;
+    };
+    const uint64_t last_start_ms = segments >= 2
+        ? relative_ms(whisper_full_get_segment_t0_from_state(state, segments - 1)) : 0;
+    PrecedingSegment preceding;
+    if (segments >= 3 && !run.last_window) {
+        preceding.start_ms = relative_ms(whisper_full_get_segment_t0_from_state(state, segments - 2));
+        preceding.end_ms = relative_ms(whisper_full_get_segment_t1_from_state(state, segments - 2));
+    }
+    return cut_window(segments, run.last_window, window_ms, last_start_ms, preceding);
+}
+
+void on_new_segment(whisper_context* /*ctx*/, whisper_state* state, int /*n_new*/, void* user_data) {
     RunState& run = *static_cast<RunState*>(user_data);
     const int total = whisper_full_n_segments_from_state(state);
-    for (int i = total - n_new; i < total; i++) {
-        EngineSegment segment = read_segment(run, state, i);
+    const WindowCut cut = window_cut_for(run, state, total);
+    // A re-decode can merge held segments or return silence. Only preview
+    // the stable prefix. Later callbacks release any newly stable indexes.
+    for (; run.previewed < cut.finalize && !run.stopped(); ++run.previewed) {
+        EngineSegment segment = read_segment(run, state, run.previewed);
         if (!(*run.sink)(segment, /*is_final=*/false)) {
             run.abort.store(true);
+            return;
         }
     }
 }
@@ -361,8 +381,7 @@ EngineResult Transcriber::run(whisper_context* ctx, whisper_state* state,
 
     while (true) {
         size_t fresh_samples = 0;
-        // Fill the window. buffer may already hold the carried-over tail
-        // of the previous window's unfinalized last segment.
+        // The buffer can already hold unfinalized audio from the previous window.
         while (!source_done && buffer.size() < window_samples) {
             if (run.stopped()) {
                 result.aborted = true;
@@ -398,14 +417,14 @@ EngineResult Transcriber::run(whisper_context* ctx, whisper_state* state,
         if (buffer.empty()) {
             break;
         }
-        const bool last_window = source_done;
+        run.last_window = source_done;
+        run.previewed = 0;
         // Decoder timestamps can extend into its padded analysis window.
         // Both live partials and finals must stay inside actual consumed PCM.
         run.window_end_ms = consumed_samples * 1000ULL / kModelSampleRate;
 
-        // whisper refuses sub-second inputs; pad the final sliver with
-        // silence rather than dropping committed speech.
-        if (last_window && buffer.size() < kModelSampleRate) {
+        // Give a short final sliver at least one second of decoder input.
+        if (run.last_window && buffer.size() < kModelSampleRate) {
             buffer.resize(kModelSampleRate, 0.0f);
         }
 
@@ -442,16 +461,8 @@ EngineResult Transcriber::run(whisper_context* ctx, whisper_state* state,
             }
         }
 
-        // Finalize everything the window edge could not have cut: every
-        // segment on the last window, all but the last otherwise, and
-        // nothing from a window that decoded no segment at all.
         const int segments = whisper_full_n_segments_from_state(state);
-        const uint64_t window_ms = run.window_end_ms - run.window_base_ms;
-        const uint64_t last_start_ms =
-            segments >= 2
-                ? bounded_time_ms(run, whisper_full_get_segment_t0_from_state(state, segments - 1)) - run.window_base_ms
-                : 0;
-        const WindowCut cut = cut_window(segments, last_window, window_ms, last_start_ms);
+        const WindowCut cut = window_cut_for(run, state, segments);
         if (segments > cut.finalize) {
             result.window_redecodes++;
         }
@@ -475,13 +486,11 @@ EngineResult Transcriber::run(whisper_context* ctx, whisper_state* state,
         run.window_base_index += static_cast<uint32_t>(cut.finalize);
         run.window_base_speaker += window_turns;
 
-        if (last_window) {
+        if (run.last_window) {
             break;
         }
 
-        // Carry the tail: resume the next window at the first unfinalized
-        // sample (the held-back segment's own start, or the window end
-        // when everything finalized).
+        // Carry the PCM from the first unfinalized segment, if any.
         const uint64_t keep_from_sample =
             std::min<uint64_t>(cut.resume_ms * kModelSampleRate / 1000ULL, buffer.size());
         buffer.erase(buffer.begin(), buffer.begin() + static_cast<size_t>(keep_from_sample));
