@@ -1,0 +1,122 @@
+# The Jetson Orin CUDA image, on the project's own Forgejo runners.
+#
+# nano1 (the one Orin, 8 GB, no swap) runs out of memory compiling this
+# fleet's C++ images, and compiling CUDA code needs no GPU. So a 16 GB
+# Raspberry Pi (label arm64-16gb) compiles the image and runs the in-build
+# test suite, the result goes to the Forgejo registry, and nano1 (label
+# arm64-cuda) only pulls it and runs the tests that need the GPU.
+#
+# Tags: orin-<sha> is the production image and orin-test-<sha> the
+# qualification image (the same server plus the test binaries). Neither
+# says the GPU tests passed; orin does, and only a main build gets it.
+name: orin-cuda
+
+on:
+  push:
+    branches: [main, ci/orin-cuda-image]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: git.rokkon.com/ai-pipestream/grpc-asr
+
+jobs:
+  build:
+    name: compile on a 16 GB Pi
+    if: ${{ github.server_url != 'https://github.com' }}
+    runs-on: arm64-16gb
+    timeout-minutes: 175
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Log in to the Forgejo container registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: git.rokkon.com
+          username: ${{ github.actor }}
+          password: ${{ secrets.CICD_TOKEN }}
+      # CUDA 13.2 is what the Orin's L4T driver supports and SM 87 is its
+      # GPU (README, "CUDA on Jetson Orin"). Four jobs is one per Pi core.
+      - name: Compile, run the in-build tests, and push
+        run: |
+          set -eu
+          for target in qualification production; do
+            tag=orin-${{ github.sha }}
+            [ "$target" = production ] || tag=orin-test-${{ github.sha }}
+            docker buildx build --platform linux/arm64 --target "$target" \
+              --build-arg GRPC_ASR_BUILD_IMAGE=nvidia/cuda:13.2.1-devel-ubuntu24.04 \
+              --build-arg GRPC_ASR_RUNTIME_IMAGE=nvidia/cuda:13.2.1-runtime-ubuntu24.04 \
+              --build-arg CUDA_ARCHITECTURES=87 \
+              --build-arg GRPC_ASR_BUILD_JOBS=4 \
+              --provenance=false --push -t "$IMAGE:$tag" .
+          done
+
+  gpu-test:
+    name: GPU tests on nano1
+    needs: build
+    if: ${{ github.server_url != 'https://github.com' }}
+    runs-on: arm64-cuda
+    timeout-minutes: 60
+    env:
+      MODEL_URL: https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en.bin
+      MODEL_SHA256: 921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f
+    steps:
+      - name: Log in to the Forgejo container registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: git.rokkon.com
+          username: ${{ github.actor }}
+          password: ${{ secrets.CICD_TOKEN }}
+      # The job talks to the host's Docker daemon, so a path in this job
+      # container is not one the daemon can mount: the weights go into a
+      # named volume instead.
+      - name: Transcribe on the GPU
+        shell: bash
+        run: |
+          set -euo pipefail
+          test=$IMAGE:orin-test-${{ github.sha }}
+          volume=asr-orin-models-${{ github.run_id }}
+          name=asr-orin-${{ github.run_id }}
+          cleanup() {
+            docker rm -f "$name" "$name-copy" >/dev/null 2>&1 || true
+            docker volume rm "$volume" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker pull -q "$test"
+          curl -fsSL --retry 5 --retry-all-errors -o ggml-tiny.en.bin "$MODEL_URL"
+          echo "$MODEL_SHA256  ggml-tiny.en.bin" | sha256sum -c -
+          chmod 644 ggml-tiny.en.bin
+          docker create --name "$name-copy" -v "$volume:/models" "$test" >/dev/null
+          docker cp ggml-tiny.en.bin "$name-copy:/models/"
+          run=(--runtime nvidia -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=all
+               --read-only --tmpfs /tmp:size=512m -v "$volume:/models:ro")
+
+          echo "== transcriber-test on CUDA"
+          rc=0
+          docker run --rm "${run[@]}" \
+            -e GRPC_ASR_TEST_BACKEND=cuda \
+            -e GRPC_ASR_TEST_MODEL=/models/ggml-tiny.en.bin \
+            -e GRPC_ASR_TEST_SAMPLE=/usr/local/libexec/asr-tests/jfk.wav \
+            --entrypoint /usr/local/libexec/asr-tests/transcriber-test "$test" || rc=$?
+          # 77 is a skip, which would mean the GPU test did not run.
+          [ "$rc" = 0 ] || { echo "transcriber-test exited $rc"; exit 1; }
+
+          echo "== production server: the whole Whisper graph on the GPU"
+          image=$IMAGE:orin-${{ github.sha }}
+          docker pull -q "$image"
+          docker run -d --name "$name" "${run[@]}" -e GRPC_ASR_MODELS=tiny.en \
+            -e GRPC_ASR_CONCURRENCY=1 -e GRPC_ASR_WARMUP=1 "$image" >/dev/null
+          for _ in $(seq 1 180); do
+            docker logs "$name" 2>&1 | grep -q 'grpc-asr listening on' && break
+            [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || break
+            sleep 1
+          done
+          docker logs "$name" 2>&1 | tail -40
+          docker logs "$name" 2>&1 | grep -q 'grpc-asr listening on'
+          docker logs "$name" 2>&1 | grep -q '^grpc-asr placement: .* full graph on CUDA0 (Orin)'
+      - name: Mark the image as GPU-tested
+        if: ${{ github.ref == 'refs/heads/main' }}
+        run: docker buildx imagetools create -t "$IMAGE:orin" "$IMAGE:orin-${{ github.sha }}"
