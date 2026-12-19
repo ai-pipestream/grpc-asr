@@ -13,7 +13,7 @@ name: orin-cuda
 
 on:
   push:
-    branches: [main, ci/orin-cuda-image]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
