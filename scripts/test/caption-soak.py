@@ -49,6 +49,42 @@ def memory(proc):
             *(detail.get(key) for key in ("Pss:", "Anonymous:", "Swap:", "SwapPss:"))]
 
 
+def validate(stream, expected, duration_ms):
+    complete = None
+    finals = speech = captions = caption_tokens = 0
+    for response in stream:
+        if complete is not None:
+            raise RuntimeError("event after trailer")
+        event = response.WhichOneof("event")
+        if event == "final_segment":
+            finals += 1
+            segment = response.final_segment
+            if not segment.suppressed and segment.text.strip():
+                speech += 1
+        elif event == "audio_caption":
+            captions += 1
+            caption_tokens += response.audio_caption.generated_tokens
+        elif event == "complete":
+            complete = response.complete
+
+    if complete is None or complete.decode_warnings:
+        raise RuntimeError("missing trailer or incomplete decode")
+    if not speech:
+        raise RuntimeError("no unsuppressed final speech")
+    if complete.segment_count != finals:
+        raise RuntimeError(f"trailer reports {complete.segment_count} segments, saw {finals}")
+    # The trailer counts decoded 16 kHz samples. Allow one millisecond for
+    # resampling and integer conversion from the source WAV frame count.
+    if abs(complete.duration_ms - duration_ms) > 1:
+        raise RuntimeError(f"trailer duration {complete.duration_ms} ms, WAV {duration_ms} ms")
+    summary = complete.audio_caption_summary
+    if (captions != expected or summary.window_count != expected
+            or complete.HasField("audio_caption_summary") != bool(expected)
+            or summary.generated_tokens != caption_tokens or (expected and not caption_tokens)):
+        raise RuntimeError(f"unexpected captions ({captions}, {summary})")
+    return finals, speech, captions, caption_tokens, complete.duration_ms
+
+
 def run(args):
     data = args.wav.read_bytes()
     with wave.open(str(args.wav)) as wav:
@@ -70,35 +106,20 @@ def run(args):
     proc = Path(f"/proc/{args.pid}")
     memory(proc)  # Fail before sending any RPC if the PID is inaccessible.
     output = csv.writer(sys.stdout)
-    output.writerow(["request", "seconds", "segments", "captions", "tokens",
+    output.writerow(["request", "seconds", "segments", "speech_segments",
+                     "captions", "caption_tokens", "duration_ms",
                      "rss_kib", "anon_kib", "swap_kib", "anon_plus_swap_kib",
                      "pss_kib", "smaps_anon_kib", "smaps_swap_kib", "swap_pss_kib"])
     with grpc.insecure_channel(args.address) as channel:
         stub = AsrServiceStub(channel)
         for i in range(1, args.count + 1):
             start = time.monotonic()
-            complete = None
-            segments = captions = tokens = 0
-            for response in stub.Transcribe(requests(), timeout=180):
-                if complete is not None:
-                    raise RuntimeError("event after trailer")
-                event = response.WhichOneof("event")
-                if event == "final_segment":
-                    segments += int(bool(response.final_segment.text.strip()))
-                elif event == "audio_caption":
-                    captions += 1
-                    tokens += response.audio_caption.generated_tokens
-                elif event == "complete":
-                    complete = response.complete
-            if not segments or complete is None or complete.decode_warnings:
-                raise RuntimeError(f"request {i}: missing speech or incomplete decode")
-            summary = complete.audio_caption_summary
-            if (captions != expected or summary.window_count != expected
-                    or complete.HasField("audio_caption_summary") != bool(expected)
-                    or summary.generated_tokens != tokens or (expected and not tokens)):
-                raise RuntimeError(f"request {i}: unexpected captions ({captions}, {summary})")
-            output.writerow([i, round(time.monotonic() - start, 3), segments, captions,
-                             tokens, *memory(proc)])
+            stream = stub.Transcribe(requests(), timeout=180)
+            try:
+                counts = validate(stream, expected, duration_ms)
+            except RuntimeError as error:
+                raise RuntimeError(f"request {i}: {error}") from error
+            output.writerow([i, round(time.monotonic() - start, 3), *counts, *memory(proc)])
             sys.stdout.flush()
 
 
