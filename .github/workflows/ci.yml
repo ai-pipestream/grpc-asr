@@ -6,10 +6,15 @@
 # both architectures, and OpenVINO.
 name: ci
 
+# scripts/ci-plan.sh says how much of this a change needs: a pull request into
+# develop runs none of it, because the smallest build here compiles gRPC first,
+# and the tests and the image run on develop.
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
+    # edited: one that is moved to another base needs another plan.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   workflow_dispatch:
 
 permissions:
@@ -23,8 +28,42 @@ env:
   TEST_MODEL_URL: https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en.bin
   TEST_MODEL_SHA256: 921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f
 
+# A newer push replaces the run it supersedes. Not on main.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tests: ${{ steps.plan.outputs.tests }}
+      image: ${{ steps.plan.outputs.image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2 # The plan compares a merge with its parents.
+      - name: Test the plan's script
+        run: scripts/test/ci-plan-test.sh
+      - name: Decide what runs
+        id: plan
+        env:
+          MAIN: main
+          EVENT: ${{ github.event_name }}
+          SERVER_URL: ${{ github.server_url }}
+          REF_NAME: ${{ github.ref_name }}
+          BEFORE: ${{ github.event.before }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        run: scripts/ci-plan.sh | tee -a "$GITHUB_OUTPUT"
+
   proto-contract:
+    needs: plan
+    if: ${{ needs.plan.outputs.tests == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -44,15 +83,18 @@ jobs:
         run: '"$RUNNER_TEMP/buf" lint'
       - name: buf breaking against the base (additive only)
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          # develop is held to main, a push to main to the commit before.
+          BASE: ${{ github.event.pull_request.base.sha || (github.ref != 'refs/heads/main' && 'main') || github.event.before }}
         run: |
-          base=${BASE_SHA:-HEAD~1}
-          git fetch --no-tags --depth=1 origin "$base" 2>/dev/null || true
+          git fetch --no-tags --depth=1 origin "$BASE"
+          base=$(git rev-parse FETCH_HEAD)
           mkdir -p "$RUNNER_TEMP/base"
           git archive "$base" | tar -x -C "$RUNNER_TEMP/base"
           "$RUNNER_TEMP/buf" breaking --against "$RUNNER_TEMP/base"
 
   image:
+    needs: plan
+    if: ${{ needs.plan.outputs.image == 'true' }}
     name: image ${{ matrix.variant }} ${{ matrix.arch }}
     # GitHub provides native aarch64 qualification. Forgejo covers amd64.
     runs-on: ${{ matrix.arch == 'arm64' && github.server_url == 'https://github.com' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
