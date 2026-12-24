@@ -74,15 +74,16 @@ jobs:
         id: changes
         env:
           GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
           base=
           if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = branch ]; then
-            # Not the push before this one: its own run may have failed.
+            # Not only the push before this one, whose own run may have failed.
             base=$(gh run list --workflow publish.yml --event push --branch "$GITHUB_REF_NAME" \
               --status success --limit 1 --json headSha --jq '.[].headSha')
           fi
-          scripts/ci-plan.sh image "$base" >> "$GITHUB_OUTPUT"
+          scripts/ci-plan.sh image "$base" "$BEFORE" >> "$GITHUB_OUTPUT"
 
   build:
     needs: changes
@@ -188,6 +189,11 @@ jobs:
     # digests than platforms and scripts/publish-manifests.sh refuses it.
     if: ${{ github.server_url == 'https://github.com' && (!cancelled()) && needs.changes.outputs.image == 'true' }}
     runs-on: ubuntu-latest
+    # One after the other, so that none names an image after another has looked
+    # for newer code.
+    concurrency:
+      group: publish-names
+      queue: max
     strategy:
       fail-fast: false
       matrix:
@@ -246,6 +252,8 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
+          # A version names one commit's image, whichever run is last.
+          if [ -n "$VERSION" ]; then scripts/ci-plan.sh version "$VERSION"; fi
           digests=()
           for file in "$RUNNER_TEMP"/digests/*; do
             [ -e "$file" ] && digests+=("$(basename "$file")")
