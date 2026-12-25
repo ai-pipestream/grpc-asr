@@ -58,10 +58,38 @@ env:
   HUB_REPO: docker.io/pipestreamai/grpc-asr
 
 jobs:
+  # Says whether the push is more than documentation. A tag and a manual run
+  # have nothing to compare with and always publish.
+  changes:
+    if: ${{ github.server_url == 'https://github.com' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # To find the last run that published.
+    outputs:
+      image: ${{ steps.changes.outputs.image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Look for changes that are not documentation
+        id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base=
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = branch ]; then
+            # Not only the push before this one, whose own run may have failed.
+            base=$(gh run list --workflow publish.yml --event push --branch "$GITHUB_REF_NAME" \
+              --status success --limit 1 --json headSha --jq '.[].headSha')
+          fi
+          scripts/ci-plan.sh image "$base" "$BEFORE" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: changes
     # Images publish from GitHub, the fleet's publishing forge; the Forgejo
     # mirror of this workflow does not push a second copy.
-    if: ${{ github.server_url == 'https://github.com' }}
+    if: ${{ github.server_url == 'https://github.com' && needs.changes.outputs.image == 'true' }}
     name: Build ${{ matrix.variant }} ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout }}
@@ -155,12 +183,17 @@ jobs:
 
   publish:
     name: Publish ${{ matrix.variant }}
-    needs: build
+    needs: [build, changes]
     # Runs even when a build leg failed, so one variant's failure does not
     # hold the others back: a variant whose leg is missing has fewer
     # digests than platforms and scripts/publish-manifests.sh refuses it.
-    if: ${{ github.server_url == 'https://github.com' && (!cancelled()) }}
+    if: ${{ github.server_url == 'https://github.com' && (!cancelled()) && needs.changes.outputs.image == 'true' }}
     runs-on: ubuntu-latest
+    # One after the other, so that none names an image after another has looked
+    # for newer code.
+    concurrency:
+      group: publish-names
+      queue: max
     strategy:
       fail-fast: false
       matrix:
@@ -206,13 +239,21 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Look for newer code on main
+        id: newer
+        env:
+          MAIN: main
+        run: scripts/ci-plan.sh latest >> "$GITHUB_OUTPUT"
       - name: Create the manifest lists and prove them
         env:
           SUFFIX: ${{ matrix.suffix }}
           PLATFORMS: ${{ matrix.platforms }}
+          LATEST: ${{ steps.newer.outputs.latest }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
+          # A version names one commit's image, whichever run is last.
+          if [ -n "$VERSION" ]; then scripts/ci-plan.sh version "$VERSION"; fi
           digests=()
           for file in "$RUNNER_TEMP"/digests/*; do
             [ -e "$file" ] && digests+=("$(basename "$file")")
